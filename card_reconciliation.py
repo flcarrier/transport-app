@@ -118,7 +118,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
     def rows_for(batch):
         entries=[dict(r,id=r['id'],date=r['purchased_on'],member=r['member_name'],fuel=r['is_fuel']) for r in query('SELECT * FROM card_statement_entries WHERE batch_id=? ORDER BY line_no',(batch,))]
         receipts=[dict(r) for r in query('''SELECT f.*,d.name AS driver_name FROM fuel_transactions f LEFT JOIN drivers d ON d.id=f.driver_id
-            JOIN fuel_receipts r ON r.id=f.receipt_id AND r.transaction_id=f.id WHERE f.receipt_id IS NOT NULL''')]
+            JOIN fuel_receipts r ON r.id=f.receipt_id AND r.transaction_id=f.id AND r.is_discarded=0 WHERE f.receipt_id IS NOT NULL''')]
         mapping={r['member_key']:r['driver_id'] for r in query('SELECT * FROM card_statement_members')}
         reviews=[dict(r) for r in query('SELECT * FROM card_statement_reviews')]
         return reconcile(entries,receipts,mapping,reviews)
@@ -199,7 +199,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
                             txid=request.form.get('transaction_id','')
                             tx=run(conn,'SELECT * FROM fuel_transactions WHERE id=? AND receipt_id IS NOT NULL'+(' FOR UPDATE' if postgres else ''),(txid,)).fetchone()
                             if not tx or tx['driver_id']!=mapping['driver_id']:raise ValueError('Choose an approved receipt for the assigned driver.')
-                            if not run(conn,'SELECT id FROM fuel_receipts WHERE id=? AND transaction_id=?',(tx['receipt_id'],tx['id'])).fetchone():raise ValueError('This receipt is not approved.')
+                            if not run(conn,'SELECT id FROM fuel_receipts WHERE id=? AND transaction_id=? AND is_discarded=0',(tx['receipt_id'],tx['id'])).fetchone():raise ValueError('This receipt is not approved.')
                             if (tx['cents']!=charge['debit_cents'] or tx['purchased_on']!=charge['purchased_on']) and not note:raise ValueError('Explain the date or amount difference before confirming this match.')
                             occupied=run(conn,'SELECT entry_id FROM card_statement_reviews WHERE transaction_id=? AND entry_id!=?',(txid,entry)).fetchone()
                             if occupied:raise ValueError('That receipt is already reconciled to another charge. Review the other match or exclude an overlapping statement entry.')
@@ -241,7 +241,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
         for driver in sorted({r['driver_id'] for r in missing},key=lambda x:names.get(x,'')):
             items=''.join(f"<li>{r['date']} - {esc(r['description'])} - ${r['debit_cents']/100:,.2f}</li>" for r in missing if r['driver_id']==driver)
             requests+=f"<h3>{esc(names.get(driver,'Unassigned'))}</h3><ul>{items}</ul>"
-        all_approved=query('SELECT f.id,f.driver_id,f.purchased_on,f.cents,f.merchant,f.receipt_id FROM fuel_transactions f JOIN fuel_receipts r ON r.id=f.receipt_id AND r.transaction_id=f.id WHERE f.receipt_id IS NOT NULL')
+        all_approved=query('SELECT f.id,f.driver_id,f.purchased_on,f.cents,f.merchant,f.receipt_id FROM fuel_transactions f JOIN fuel_receipts r ON r.id=f.receipt_id AND r.transaction_id=f.id AND r.is_discarded=0 WHERE f.receipt_id IS NOT NULL')
         by_driver={}
         for tx in all_approved:by_driver.setdefault(tx['driver_id'],[]).append(tx)
         page_no=max(1,int(request.args.get('page','1'))) if request.args.get('page','1').isdigit() else 1

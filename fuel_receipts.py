@@ -363,13 +363,13 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
             return fail('Receipt PDF not found.',404)
         rows = batch_rows(batch_id)
         saved = sum(bool(r['transaction_id']) for r in rows)
-        items = ''.join(f"<tr><td>{r['page_no']}</td><td><a href='/fuel/receipts/{r['id']}'>{esc(r['original_name'])}</a></td><td>{'Saved' if r['transaction_id'] else ('Discarded draft' if r['is_discarded'] else 'Review needed')}</td></tr>" for r in rows)
+        items = ''.join(f"<tr><td>{r['page_no']}</td><td><a href='/fuel/receipts/{r['id']}'>{esc(r['original_name'])}</a></td><td>{'Deleted' if r['is_discarded'] else ('Saved' if r['transaction_id'] else 'Review needed')}</td></tr>" for r in rows)
         pending = next((r for r in rows if not r['transaction_id'] and not r['is_discarded']),None)
         start = f"<p><a href='/fuel/receipts/{pending['id']}'>Review Next Receipt</a></p>" if pending else ''
         return page(f"""<div class='card'><h1>Uploaded Receipts</h1><p>{esc(batch['original_name'])}</p>
           <p>{len(rows)} separate receipt(s) · {saved} saved to fuel.</p>
           <p>Each photo or PDF page is a separate receipt. Review each driver's assignment, date, gallons and fuel amount before saving. Uploading alone does not add fuel charges.</p>
-          {start}<div style='overflow:auto;'><table><tr><th>#</th><th>Receipt</th><th>Status</th></tr>{items}</table></div>
+          {start}<div style='overflow:auto;'><table><tr><th>#</th><th>Receipt</th><th>Status</th><th>Actions</th></tr>{items}</table></div>
           <p><a href='/fuel/receipts'>Upload More Receipts</a></p></div>""")
 
     def upload_pdf(data, filename):
@@ -415,18 +415,18 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
                       FROM fuel_receipts r LEFT JOIN fuel_transactions f ON f.id=r.transaction_id
                       LEFT JOIN drivers d ON d.id=f.driver_id WHERE r.is_discarded=0 ORDER BY r.uploaded_at DESC''')
         discarded=query('SELECT id,original_name FROM fuel_receipts WHERE is_discarded=1 ORDER BY uploaded_at DESC')
-        restore=''.join(f"<form method='post' action='/fuel/receipts/{r['id']}/restore'>{esc(r['original_name'])} <button>Restore Receipt Draft</button></form>" for r in discarded)
+        restore=''.join(f"<form method='post' action='/fuel/receipts/{r['id']}/restore'>{esc(r['original_name'])} <button>Restore Receipt</button></form>" for r in discarded)
         items=''.join(f"<tr><td><a href='/fuel/receipts/{r['id']}'>{esc(r['original_name'])}</a></td>"
                       f"<td>{esc(r['driver_name'] or 'Review needed')}</td><td>{esc(r['purchased_on'] or '')}</td>"
                       f"<td>{('$'+format(r['cents']/100,',.2f')) if r['cents'] is not None else ''}</td>"
-                      f"<td>{'Saved' if r['transaction_id'] else 'Not saved to fuel yet'}</td></tr>" for r in rows)
+                      f"<td>{'Saved' if r['transaction_id'] else 'Not saved to fuel yet'}</td><td><a href='/fuel/receipts/{r['id']}/delete'>Delete Receipt</a></td></tr>" for r in rows)
         return page(f"""<div class='card'><h1>Scan / Upload Fuel Receipt</h1>
           <p><a href='/fuel/receipts/scan'>Open Phone Camera / Scan Page</a></p>
           {receipt_upload_controls()}
           <p>Card digits suggest a driver only when the match is unique. Cash or unreadable cards can be assigned manually.</p>
           <p><a href='/fuel'>Fuel Reports</a> · <a href='/driver-loads'>Driver Reports</a></p>
-          <div style='overflow:auto;'><table><tr><th>Receipt</th><th>Driver</th><th>Purchase date</th><th>Total</th><th>Status</th></tr>{items}</table></div>
-          <details><summary>Discarded receipt drafts</summary>{restore or '<p>No discarded drafts.</p>'}</details></div>""")
+          <div style='overflow:auto;'><table><tr><th>Receipt</th><th>Driver</th><th>Purchase date</th><th>Total</th><th>Status</th><th>Actions</th></tr>{items}</table></div>
+          <details><summary>Deleted receipts / discarded drafts</summary>{restore or '<p>No discarded drafts.</p>'}</details></div>""")
 
     def upload_multiple(uploads):
         if len(uploads) > 20:
@@ -475,7 +475,7 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
                         (uuid.uuid4().hex, digest, name, base64.b64encode(data).decode('ascii'),
                          mime, json.dumps(images), '{}', datetime.now().isoformat()))
                     actual = run(conn, 'SELECT id FROM fuel_receipts WHERE digest=?', (digest,)).fetchone()
-                    run(conn, 'UPDATE fuel_receipts SET is_discarded=0 WHERE id=?', (actual['id'],))
+                    run(conn, 'UPDATE fuel_receipts SET is_discarded=0 WHERE id=? AND transaction_id IS NULL', (actual['id'],))
                     run(conn, '''INSERT INTO fuel_receipt_batch_pages(batch_id,page_no,receipt_id)
                         VALUES (?,?,?) ON CONFLICT(batch_id,page_no) DO NOTHING''',
                         (batch_id, number, actual['id']))
@@ -502,7 +502,7 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
         digest=hashlib.sha256(data).hexdigest()
         existing=query_one('SELECT id FROM fuel_receipts WHERE digest=?',(digest,))
         if existing:
-            execute('UPDATE fuel_receipts SET is_discarded=0 WHERE id=?',(existing['id'],))
+            execute('UPDATE fuel_receipts SET is_discarded=0 WHERE id=? AND transaction_id IS NULL',(existing['id'],))
             return redirect('/fuel/receipts/'+existing['id'])
         try:
             images,mime=receipt_images(data)
@@ -562,6 +562,8 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
         return jsonify(suggestions)
 
     def review(receipt, values=None, message='', duplicate=False):
+        if receipt['is_discarded']:
+            return page(f"<div class='card'><h1>Deleted Receipt</h1><p>This receipt is excluded from current fuel totals and reconciliation.</p><form method='post' action='/fuel/receipts/{receipt['id']}/restore'><button>Restore Receipt</button></form><a href='/fuel/receipts'>All receipts</a></div>")
         fields=dict(json.loads(receipt['suggestions_json']))
         if values is not None:
             fields.update({k:values.get(k,'') for k in ('purchased_on','merchant','location','gallons','total','card','reference','driver_id')})
@@ -577,7 +579,7 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
         notice=f"<p role='alert' style='color:#a11;font-weight:bold;'>Receipt not saved. {esc(message)}</p>" if message else ''
         if saved:
             return page(f"""<div class='card'><h1>Saved Fuel Receipt</h1><p role='status' style='color:#176b32;font-weight:bold;'>Fuel receipt saved successfully.</p>{batch_links(receipt['id'])}<p>This receipt is already saved. Uploading it again will not create another charge.</p>
-              <p>Driver: <strong>{esc(saved['driver_name'])}</strong> · Date: {saved['purchased_on']} · Gallons: {esc(saved['gallons'])} · Total: ${saved['cents']/100:,.2f}</p><p><a href='/fuel/receipts/{receipt['id']}/edit'>Edit Receipt</a></p>
+              <p>Driver: <strong>{esc(saved['driver_name'])}</strong> · Date: {saved['purchased_on']} · Gallons: {esc(saved['gallons'])} · Total: ${saved['cents']/100:,.2f}</p><p><a href='/fuel/receipts/{receipt['id']}/edit'>Edit Receipt</a> · <a href='/fuel/receipts/{receipt['id']}/delete'>Delete Receipt</a></p>
               <p><a href='/fuel/receipts'>More receipts</a> · <a href='/fuel'>Fuel Reports</a> · <a href='/fuel/receipts/{receipt['id']}/original'>Download original receipt</a></p>{preview}</div>""")
         duplicate_check=("<label><input type='checkbox' name='allow_duplicate' value='yes' style='width:auto;' required> I checked the possible duplicate and this is a different purchase.</label>" if duplicate else '')
         return page(f"""<div class='card'><h1>Review Fuel Receipt</h1>{batch_links(receipt['id'])}{notice}
@@ -604,7 +606,7 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
             <p id='save-status' role='status' aria-live='polite'>Check the review box, then press Confirm and Save Fuel Receipt. Review Next Receipt does not save this receipt.</p>
             <button type='submit' id='save-receipt'>Confirm and Save Fuel Receipt</button>
             <a href='/fuel/receipts'>Back to receipts</a>
-          </form></div><form method='post' action='/fuel/receipts/{receipt['id']}/discard'><button>Discard Receipt Draft</button></form></div>
+          </form></div><form method='post' action='/fuel/receipts/{receipt['id']}/discard'><button>Delete Receipt</button></form></div>
           <script>
           (() => {{
             const form=document.getElementById('receipt-review'),status=document.getElementById('ocr-status');
@@ -676,6 +678,30 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
         receipt=query_one('SELECT * FROM fuel_receipts WHERE id=?',(receipt_id,))
         return review(receipt) if receipt else fail('Receipt not found.',404)
 
+    @app.route('/fuel/receipts/<receipt_id>/delete',methods=['GET','POST'])
+    def delete_receipt(receipt_id):
+        receipt=query_one('SELECT * FROM fuel_receipts WHERE id=?',(receipt_id,))
+        if not receipt:return fail('Receipt not found.',404)
+        if request.method=='POST':
+            if request.form.get('confirmed')!='yes':return fail('Confirm Delete Receipt before continuing.')
+            with closing(db()) as conn:
+                try:
+                    if not postgres:conn.execute('BEGIN IMMEDIATE')
+                    current=run(conn,'SELECT * FROM fuel_receipts WHERE id=?'+(' FOR UPDATE' if postgres else ''),(receipt_id,)).fetchone()
+                    if current['transaction_id']:
+                        run(conn,'SELECT id FROM fuel_transactions WHERE id=?'+(' FOR UPDATE' if postgres else ''),(current['transaction_id'],)).fetchone()
+                        covered=run(conn,'SELECT report_id FROM driver_fuel_report_items WHERE transaction_id=? AND active=1',(current['transaction_id'],)).fetchone()
+                        if covered:return fail('This receipt belongs to a saved fuel report. Void that report coverage before deleting the receipt. Original saved reports are preserved.',409)
+                    run(conn,'UPDATE fuel_receipts SET is_discarded=1 WHERE id=?',(receipt_id,))
+                    conn.commit()
+                except Exception:
+                    conn.rollback();raise
+            return redirect('/fuel/receipts')
+        return page(f"""<div class='card'><h1>Delete Receipt</h1><p>{esc(receipt['original_name'])}</p>
+          <p>This removes the receipt from current fuel totals and available reconciliation matches. The original is kept so you can restore it under Deleted receipts / discarded drafts.</p>
+          <form method='post'><label><input type='checkbox' name='confirmed' value='yes' required style='width:auto;'> Delete this receipt and exclude its fuel purchase.</label><button>Confirm Delete Receipt</button></form>
+          <a href='/fuel/receipts/{receipt_id}'>Cancel</a></div>""")
+
     @app.route('/fuel/receipts/<receipt_id>/discard',methods=['POST'])
     def discard_receipt(receipt_id):
         execute('UPDATE fuel_receipts SET is_discarded=1 WHERE id=? AND transaction_id IS NULL',(receipt_id,))
@@ -695,6 +721,8 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
         if receipt['transaction_id']:
             return redirect('/fuel/receipts/'+receipt_id)
         try:
+            if receipt['is_discarded']:
+                raise ValueError('Restore this deleted receipt before saving it.')
             if request.form.get('confirmed')!='yes':
                 raise ValueError('Confirm the receipt details and driver before saving.')
             raw_driver=request.form.get('driver_id','').strip()
@@ -718,7 +746,7 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
                 raise ValueError('Enter only the last four or five card digits, or leave the card blank for cash.')
             cents=int(total*100)
             duplicates=query('''SELECT f.id FROM fuel_transactions f
-                WHERE f.purchased_on=? AND f.cents=? AND (f.driver_id=? OR
+                WHERE NOT EXISTS (SELECT 1 FROM fuel_receipts r WHERE r.transaction_id=f.id AND r.is_discarded=1) AND f.purchased_on=? AND f.cents=? AND (f.driver_id=? OR
                 (f.driver_id IS NULL AND ?!='' AND f.card!='' AND (? LIKE (? || f.card) OR f.card LIKE ?)))''',
                 (purchased_on,cents,driver_id,card,card,'%', '%'+card))
             if duplicates and request.form.get('allow_duplicate')!='yes':
@@ -727,6 +755,9 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
             reference=request.form.get('reference','').strip()[:80] or 'Receipt '+receipt_id[:8]
             with closing(db()) as conn:
                 try:
+                    if not postgres:conn.execute('BEGIN IMMEDIATE')
+                    latest=run(conn,'SELECT is_discarded FROM fuel_receipts WHERE id=?'+(' FOR UPDATE' if postgres else ''),(receipt_id,)).fetchone()
+                    if latest['is_discarded']:raise ValueError('Restore this deleted receipt before saving it.')
                     existing=run(conn,'SELECT id FROM fuel_transactions WHERE receipt_id=?',(receipt_id,)).fetchone()
                     if not existing:
                         run(conn,'''INSERT INTO fuel_transactions
@@ -759,7 +790,7 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
     def edit_saved_receipt(receipt_id):
         from fuel_reports import iso_date, number
         receipt=query_one('SELECT * FROM fuel_receipts WHERE id=?',(receipt_id,))
-        if not receipt or not receipt['transaction_id']:
+        if not receipt or receipt['is_discarded'] or not receipt['transaction_id']:
             return fail('Save and approve this receipt before editing it.',404)
         saved=query_one('SELECT * FROM fuel_transactions WHERE id=? AND receipt_id=?',(receipt['transaction_id'],receipt_id))
         if not saved:return fail('Saved fuel purchase not found.',404)
@@ -790,7 +821,7 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
                         covered=run(conn,'SELECT report_id FROM driver_fuel_report_items WHERE transaction_id=? AND active=1',(saved['id'],)).fetchone()
                         if covered and (driver_id!=current['driver_id'] or date!=current['purchased_on']):
                             raise ValueError('This receipt is covered by a saved fuel report. Void that report coverage using the link below before changing its driver or purchase date.')
-                        duplicates=run(conn,'''SELECT id FROM fuel_transactions WHERE id!=? AND purchased_on=? AND cents=? AND
+                        duplicates=run(conn,'''SELECT id FROM fuel_transactions WHERE NOT EXISTS (SELECT 1 FROM fuel_receipts r WHERE r.transaction_id=fuel_transactions.id AND r.is_discarded=1) AND id!=? AND purchased_on=? AND cents=? AND
                             (driver_id=? OR (driver_id IS NULL AND ?!='' AND card!='' AND (? LIKE (? || card) OR card LIKE ?)))''',
                             (saved['id'],date,cents,driver_id,card,card,'%', '%'+card)).fetchall()
                         if duplicates and request.form.get('allow_duplicate')!='yes':

@@ -163,7 +163,7 @@ def register_fuel(app, db, query, query_one, execute, normalize_sql, page, esc, 
 
     def eligible(driver_id, card, end):
         return query('''SELECT f.* FROM fuel_transactions f
-                        WHERE (f.driver_id=? OR (f.driver_id IS NULL AND f.card=? AND f.card!='')) AND f.purchased_on<=?
+                        WHERE NOT EXISTS (SELECT 1 FROM fuel_receipts r WHERE r.transaction_id=f.id AND r.is_discarded=1) AND (f.driver_id=? OR (f.driver_id IS NULL AND f.card=? AND f.card!='')) AND f.purchased_on<=?
                           AND NOT EXISTS (SELECT 1 FROM driver_fuel_report_items i WHERE i.transaction_id=f.id AND i.active=1)
                         ORDER BY f.purchased_on, f.transaction_no''', (driver_id, card or '', end))
 
@@ -206,7 +206,7 @@ def register_fuel(app, db, query, query_one, execute, normalize_sql, page, esc, 
         gallons = sum((Decimal(r['gallons']) for r in rows), Decimal('0'))
         saved = query('SELECT * FROM driver_fuel_reports WHERE driver_id=? ORDER BY saved_at DESC', (driver_id,))
         links = ''.join(f"<li><a href='/fuel/reports/{r['id']}'>{esc(r['start_date'])} through {esc(r['end_date'])} — {'VOIDED — ' if r['voided'] else ''}{'Previous report coverage' if r['kind']=='prior' else 'Saved fuel report'}</a></li>" for r in saved)
-        bounds = query_one("SELECT MIN(purchased_on) AS first_date, MAX(purchased_on) AS last_date, COUNT(*) AS n FROM fuel_transactions f WHERE f.driver_id=? OR (f.driver_id IS NULL AND f.card=? AND f.card!='')", (driver_id,card or ''))
+        bounds = query_one("SELECT MIN(purchased_on) AS first_date, MAX(purchased_on) AS last_date, COUNT(*) AS n FROM fuel_transactions f WHERE NOT EXISTS (SELECT 1 FROM fuel_receipts r WHERE r.transaction_id=f.id AND r.is_discarded=1) AND (f.driver_id=? OR (f.driver_id IS NULL AND f.card=? AND f.card!=''))", (driver_id,card or ''))
         info = (f"Saved/imported purchases for this driver: {esc(bounds['first_date'])} through {esc(bounds['last_date'])}. "
                 'This is only the history imported, not proof that every purchase is available.' if bounds['n'] else 'No fuel purchases saved or imported for this driver.')
         form = ''
@@ -340,13 +340,17 @@ def register_fuel(app, db, query, query_one, execute, normalize_sql, page, esc, 
                 raise ValueError('Select an existing driver first.')
             with closing(db()) as conn:
                 try:
+                    if not postgres:conn.execute('BEGIN IMMEDIATE')
+                    if postgres:
+                        locks=','.join('?' for _ in ids)
+                        run(conn,f'SELECT id FROM fuel_transactions WHERE id IN ({locks}) ORDER BY id FOR UPDATE',ids).fetchall()
                     existing = run(conn, 'SELECT * FROM driver_fuel_reports WHERE id=?', (report_id,)).fetchone()
                     if existing:
                         existing_ids = sorted(r['transaction_id'] for r in run(conn, 'SELECT transaction_id FROM driver_fuel_report_items WHERE report_id=?', (report_id,)).fetchall())
                         if existing['driver_id'] != driver_id or existing['start_date'] != start or existing['end_date'] != end or ids != existing_ids or existing['kind'] != kind:
                             raise ValueError('This report was already saved with different selections. Refresh the preview.')
                         return redirect('/fuel/reports/' + report_id)
-                    rows = run(conn, '''SELECT f.* FROM fuel_transactions f WHERE (f.driver_id=? OR (f.driver_id IS NULL AND f.card=? AND f.card!='')) AND f.purchased_on<=?
+                    rows = run(conn, '''SELECT f.* FROM fuel_transactions f WHERE NOT EXISTS (SELECT 1 FROM fuel_receipts r WHERE r.transaction_id=f.id AND r.is_discarded=1) AND (f.driver_id=? OR (f.driver_id IS NULL AND f.card=? AND f.card!='')) AND f.purchased_on<=?
                         AND NOT EXISTS (SELECT 1 FROM driver_fuel_report_items i WHERE i.transaction_id=f.id AND i.active=1)''', (driver_id,driver['fuel_card'] or '', end)).fetchall()
                     valid = {r['id'] for r in rows}
                     if not set(ids).issubset(valid):

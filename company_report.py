@@ -47,7 +47,7 @@ def register_company_report(app,query,query_one,page,esc,controls,statement_data
     def context():
         driver,start,end,loads,info,trips,adjustments=statement_data()
         fuel=[dict(r) for r in query('''SELECT f.* FROM fuel_transactions f
-            WHERE (f.driver_id=? OR (f.driver_id IS NULL AND f.card=? AND f.card!=''))
+            WHERE NOT EXISTS (SELECT 1 FROM fuel_receipts r WHERE r.transaction_id=f.id AND r.is_discarded=1) AND (f.driver_id=? OR (f.driver_id IS NULL AND f.card=? AND f.card!=''))
               AND f.purchased_on<=? AND (f.purchased_on>=? OR NOT EXISTS
                 (SELECT 1 FROM driver_fuel_report_items i WHERE i.transaction_id=f.id AND i.active=1))
             ORDER BY f.purchased_on,f.transaction_no,f.id''',(driver['id'],driver['fuel_card'] or '',end,start))]
