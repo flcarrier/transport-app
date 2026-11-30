@@ -16,6 +16,68 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 PDF_LOCK = threading.Lock()
 
 
+def receipt_upload_controls():
+    # Keep native inputs visible: iPhone Safari can open them directly on a tap,
+    # without a hidden-input click, asynchronous handler, or camera permission API.
+    return """
+      <style>
+        .receipt-upload {max-width:680px;min-width:0;}
+        .receipt-upload form {border:1px solid #ddd;border-radius:12px;padding:14px;margin:14px 0;}
+        .receipt-upload input[type=file] {display:block;min-height:52px;max-width:100%;font-size:16px;background:#f0f5ff;border:1px solid #b8cbee;border-radius:8px;}
+        .receipt-upload input::file-selector-button {min-height:44px;padding:10px;font-size:16px;cursor:pointer;}
+        .receipt-upload button {min-height:48px;font-size:16px;}
+        .receipt-upload label {display:block;font-weight:bold;}
+        .receipt-upload h2 {font-size:20px;}
+        @media(max-width:600px) {body {margin:12px;} .receipt-upload form {padding:10px;}}
+      </style>
+      <div class='receipt-upload'>
+        <p>Take a receipt photo here and upload it directly. It will be available on your PC for review. No email needed.</p>
+        <form method='post' action='/fuel/receipts/upload' enctype='multipart/form-data'>
+          <h2>Take Receipt Photo</h2>
+          <label for='receipt-camera'>Tap Choose File below to open your camera</label>
+          <input id='receipt-camera' type='file' name='file' accept='image/*' capture='environment' required>
+          <button>Upload Camera Photo</button>
+        </form>
+        <form method='post' action='/fuel/receipts/upload' enctype='multipart/form-data'>
+          <h2>Choose Photos</h2>
+          <label for='receipt-photos'>Select one or more receipt photos</label>
+          <input id='receipt-photos' type='file' name='file' accept='image/*' multiple required>
+          <button>Upload Selected Photos</button>
+        </form>
+        <form method='post' action='/fuel/receipts/upload' enctype='multipart/form-data'>
+          <h2>Choose PDFs / Files</h2>
+          <label for='receipt-files'>Select saved scans from Files</label>
+          <input id='receipt-files' type='file' name='file' multiple required>
+          <p class='muted'>Choose PDF, JPG, PNG or HEIC files. PDFs must have one receipt per page.</p>
+          <button>Upload Selected Files</button>
+        </form>
+        <p role='status' id='receipt-upload-status' aria-live='polite'></p>
+        <p>Up to 20 files and 20 receipts per upload, 12 MB per file and 48 MB total. Uploading keeps a draft; review each receipt before saving fuel.</p>
+        <p class='muted'>If the camera does not open inside an email or another app, open this page directly in Safari. You can also scan with Notes, save the PDF to Files, and choose it above.</p>
+      </div>
+      <script>
+      (() => {
+        const status = document.getElementById('receipt-upload-status');
+        document.querySelectorAll('.receipt-upload form').forEach(form => {
+          const input = form.querySelector('input[type=file]');
+          input.addEventListener('change', () => {
+            status.textContent = input.files.length ? input.files.length + ' file(s) selected. Tap the upload button in that section.' : '';
+          });
+          form.addEventListener('submit', event => {
+            const files = Array.from(input.files);
+            if(files.length > 20 || files.some(f => f.size > 12*1024*1024) || files.reduce((n,f) => n+f.size,0) > 48*1024*1024) {
+              event.preventDefault(); status.textContent = 'Choose up to 20 files, 12 MB per file and 48 MB total.';
+              status.scrollIntoView({block:'center'}); return;
+            }
+            status.textContent = 'Uploading receipts. Keep this page open until review appears.';
+            form.querySelector('button').disabled = true;
+          });
+        });
+      })();
+      </script>
+    """
+
+
 def receipt_fields(text):
     """Suggestions only: do not infer a driver from a name printed on a receipt."""
     lines = [re.sub(r'\s+', ' ', line).strip() for line in text[:30000].splitlines() if line.strip()]
@@ -238,6 +300,11 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
                 return fail('No partial upload was saved. Please try uploading this PDF again.',409)
         return redirect('/fuel/receipt-batches/'+batch_id)
 
+    @app.route('/fuel/receipts/scan')
+    def receipt_scan():
+        return page("<div class='card'><h1>Scan Fuel Receipts</h1>" + receipt_upload_controls() +
+                    "<p><a href='/fuel/receipts'>View All Fuel Receipts</a></p></div>")
+
     @app.route('/fuel/receipts')
     def receipt_home():
         rows=query('''SELECT r.id,r.original_name,r.uploaded_at,r.transaction_id,f.purchased_on,f.cents,d.name AS driver_name
@@ -250,14 +317,8 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
                       f"<td>{('$'+format(r['cents']/100,',.2f')) if r['cents'] is not None else ''}</td>"
                       f"<td>{'Saved' if r['transaction_id'] else 'Not saved to fuel yet'}</td></tr>" for r in rows)
         return page(f"""<div class='card'><h1>Scan / Upload Fuel Receipt</h1>
-          <p>Select several receipt photos or PDFs together. Each photo or PDF page becomes a separate receipt to review.</p>
-          <p>Up to 20 files and 20 receipts per upload, 12 MB per file and 48 MB total. PDFs must have one receipt per page. Confirm the date, station, gallons, amount and driver for each receipt before saving.</p>
-          <form method='post' action='/fuel/receipts/upload' enctype='multipart/form-data'>
-            <label>Choose receipt photos or PDFs<input type='file' name='file' accept='image/*,.heic,.heif,.pdf' multiple required></label>
-            <button>Upload and Review Receipts</button></form>
-          <form method='post' action='/fuel/receipts/upload' enctype='multipart/form-data'>
-            <label>Take a photo with your phone<input type='file' name='file' accept='image/*' capture='environment' required></label>
-            <button>Scan Photo and Review</button></form>
+          <p><a href='/fuel/receipts/scan'>Open Phone Camera / Scan Page</a></p>
+          {receipt_upload_controls()}
           <p>Card digits suggest a driver only when the match is unique. Cash or unreadable cards can be assigned manually.</p>
           <p><a href='/fuel'>Fuel Reports</a> · <a href='/driver-loads'>Driver Reports</a></p>
           <div style='overflow:auto;'><table><tr><th>Receipt</th><th>Driver</th><th>Purchase date</th><th>Total</th><th>Status</th></tr>{items}</table></div>
