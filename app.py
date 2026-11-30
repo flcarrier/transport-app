@@ -2962,7 +2962,7 @@ def driver_report():
             empty_value = r["empty_miles"] if r["empty_miles"] is not None else "0"
             mileage_hint = "From Trip Details Total Miles" if total_miles is not None else "Trip Details miles unavailable; check the trip ZIP codes"
             mileage_items.append(
-                f"<tr><td>{html_attr(r['load_no'])}</td><td>{html_attr(r['delivery_date'] or r['pickup_date'])}</td>"
+                f"<tr><td>{html_attr(r['load_no'])}</td><td>{html_attr(r['pickup_date'])}</td>"
                 f"<td>{html_attr(r['origin'])} to {html_attr(r['destination'])}<br><small>{mileage_hint}</small></td>"
                 f"<td>{format_miles(total_miles)}</td>"
                 f"<td><input form='driver-report-form' type='number' min='0' step='0.01' style='min-width:90px;' name='empty_miles_{r['id']}' value='{html_attr(empty_value)}' aria-label='Empty miles for load {r['id']}'></td></tr>")
@@ -3009,7 +3009,7 @@ def driver_report():
       <p><strong>{rate_message}</strong></p><p role='status'>{saved_message}</p>
       <p>Load trips for the selected dates, enter empty miles below, then Save Miles or Run / Download PDF. Empty miles default to 0; enter additional empty miles when applicable. Loaded miles automatically come from Trip Details Total Miles.</p>
       <h2>Paid Miles for This Report</h2>
-      <div style='overflow-x:auto;'><table><tr><th>Trip #</th><th>Date</th><th>Route</th><th>Loaded Miles</th><th>Empty Miles</th></tr>{mileage_rows}</table></div>
+      <div style='overflow-x:auto;'><table><tr><th>Trip #</th><th>Pickup Date</th><th>Route</th><th>Loaded Miles</th><th>Empty Miles</th></tr>{mileage_rows}</table></div>
       <h2>Trip Details</h2>
       <div style='overflow-x:auto;'><table>
         <tr>

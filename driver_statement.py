@@ -173,7 +173,7 @@ def register_statements(app, query, query_one, execute, page, esc, postgres, tri
             raise ValueError('Enter a pay rate with no more than four decimal places.')
         if request.method=='POST':
             save_report_miles(driver,loads,persist=False)
-        trips=[dict(load_no=r['load_no'],date=r['delivery_date'] or r['pickup_date'],
+        trips=[dict(load_no=r['load_no'],date=r['pickup_date'],
                     route=' - '.join(filter(None,[r['origin'],r['optional_stop_1'],r['optional_stop_2'],r['destination']])),
                     loaded_miles=trip_miles(r),empty_miles=r['empty_miles']) for r in loads]
         adjustments=[]
@@ -268,7 +268,7 @@ def render_statement(info, trips, adjustments):
             missing.append('empty miles')
         story += [p('INCOMPLETE: Missing ' + ', '.join(missing) + '. Enter the missing values on the Driver Report tab. The check amount has not been calculated.', 'warning'), Spacer(1,8)]
     story.append(p('Trips:', 'header'))
-    data = [[p(h, 'small') for h in ['Date','Trip #','Route','Description','Loaded\nMiles','Empty\nMiles','Total\nMiles','Amount']]]
+    data = [[p(h, 'small') for h in ['Pickup\nDate','Trip #','Route','Description','Loaded\nMiles','Empty\nMiles','Total\nMiles','Amount']]]
     for row in result['items']:
         desc = (f"{miles(row['total_miles'])} total miles @ {result['rate']:.4f}" if row['total_miles'] is not None and result['rate'] is not None else
                 f"Mileage not entered; pay rate ${result['rate']:.4f} per mile" if result['rate'] is not None else 'Pay rate not entered in driver profile')
