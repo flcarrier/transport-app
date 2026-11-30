@@ -188,7 +188,7 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
         rows = batch_rows(source['batch_id'])
         following = next((r for r in rows if r['page_no']>source['page_no'] and r['id']!=receipt_id and not r['transaction_id'] and not r['is_discarded']),None)
         next_link = f" · <a href='/fuel/receipts/{following['id']}'>Review Next Receipt</a>" if following else ''
-        return f"<p>PDF page {source['page_no']} of {len(rows)} · <a href='/fuel/receipt-batches/{source['batch_id']}'>All Receipts in This PDF</a>{next_link}</p>"
+        return f"<p>Receipt {source['page_no']} of {len(rows)} · <a href='/fuel/receipt-batches/{source['batch_id']}'>All Receipts in This Upload</a>{next_link}</p>"
 
     @app.route('/fuel/receipt-batches/<batch_id>')
     def receipt_batch(batch_id):
@@ -200,10 +200,10 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
         items = ''.join(f"<tr><td>{r['page_no']}</td><td><a href='/fuel/receipts/{r['id']}'>{esc(r['original_name'])}</a></td><td>{'Saved' if r['transaction_id'] else ('Discarded draft' if r['is_discarded'] else 'Review needed')}</td></tr>" for r in rows)
         pending = next((r for r in rows if not r['transaction_id'] and not r['is_discarded']),None)
         start = f"<p><a href='/fuel/receipts/{pending['id']}'>Review Next Receipt</a></p>" if pending else ''
-        return page(f"""<div class='card'><h1>Receipts From PDF</h1><p>{esc(batch['original_name'])}</p>
+        return page(f"""<div class='card'><h1>Uploaded Receipts</h1><p>{esc(batch['original_name'])}</p>
           <p>{len(rows)} separate receipt(s) · {saved} saved to fuel.</p>
-          <p>Each page is a separate receipt. Review each driver's assignment, date, gallons and fuel amount before saving. Uploading alone does not add fuel charges.</p>
-          {start}<div style='overflow:auto;'><table><tr><th>PDF page</th><th>Receipt</th><th>Status</th></tr>{items}</table></div>
+          <p>Each photo or PDF page is a separate receipt. Review each driver's assignment, date, gallons and fuel amount before saving. Uploading alone does not add fuel charges.</p>
+          {start}<div style='overflow:auto;'><table><tr><th>#</th><th>Receipt</th><th>Status</th></tr>{items}</table></div>
           <p><a href='/fuel/receipts'>Upload More Receipts</a></p></div>""")
 
     def upload_pdf(data, filename):
@@ -250,11 +250,11 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
                       f"<td>{('$'+format(r['cents']/100,',.2f')) if r['cents'] is not None else ''}</td>"
                       f"<td>{'Saved' if r['transaction_id'] else 'Not saved to fuel yet'}</td></tr>" for r in rows)
         return page(f"""<div class='card'><h1>Scan / Upload Fuel Receipt</h1>
-          <p>Upload a receipt photo or a PDF with one receipt per page. Each PDF page becomes a separate receipt to review.</p>
-          <p>PDFs: up to 20 pages and 12 MB. Confirm the date, station, gallons, amount and driver for each receipt before saving.</p>
+          <p>Select several receipt photos or PDFs together. Each photo or PDF page becomes a separate receipt to review.</p>
+          <p>Up to 20 files and 20 receipts per upload, 12 MB per file and 48 MB total. PDFs must have one receipt per page. Confirm the date, station, gallons, amount and driver for each receipt before saving.</p>
           <form method='post' action='/fuel/receipts/upload' enctype='multipart/form-data'>
-            <label>Choose a receipt photo or PDF<input type='file' name='file' accept='image/*,.heic,.heif,.pdf' required></label>
-            <button>Upload and Review Receipt</button></form>
+            <label>Choose receipt photos or PDFs<input type='file' name='file' accept='image/*,.heic,.heif,.pdf' multiple required></label>
+            <button>Upload and Review Receipts</button></form>
           <form method='post' action='/fuel/receipts/upload' enctype='multipart/form-data'>
             <label>Take a photo with your phone<input type='file' name='file' accept='image/*' capture='environment' required></label>
             <button>Scan Photo and Review</button></form>
@@ -263,8 +263,69 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
           <div style='overflow:auto;'><table><tr><th>Receipt</th><th>Driver</th><th>Purchase date</th><th>Total</th><th>Status</th></tr>{items}</table></div>
           <details><summary>Discarded receipt drafts</summary>{restore or '<p>No discarded drafts.</p>'}</details></div>""")
 
+    def upload_multiple(uploads):
+        if len(uploads) > 20:
+            return fail('Select no more than 20 files per upload.')
+        parts = []
+        total_bytes = 0
+        decoded_bytes = 0
+        source_digests = []
+        for uploaded in uploads:
+            data = uploaded.read(12 * 1024 * 1024 + 1)
+            total_bytes += len(data)
+            if not data or len(data) > 12 * 1024 * 1024:
+                return fail(f'{uploaded.filename[:200]}: choose a non-empty file no larger than 12 MB. No files from this upload were saved.')
+            if total_bytes > 48 * 1024 * 1024:
+                return fail('Keep the total upload under 48 MB. No files from this upload were saved.')
+            source_digests.append(hashlib.sha256(data).hexdigest())
+            try:
+                if data.startswith(b'%PDF-'):
+                    decoded = split_receipt_pdf(data)
+                    stem = uploaded.filename.rsplit('.', 1)[0][:160]
+                    named = [(f'{stem} - page {n}.pdf', part, images, mime)
+                             for n, (part, images, mime) in enumerate(decoded, 1)]
+                else:
+                    images, mime = receipt_images(data)
+                    named = [(uploaded.filename[:200], data, images, mime)]
+                for name, part, images, mime in named:
+                    decoded_bytes += len(part) + sum(len(image) for image in images)
+                    parts.append((name, part, images, mime))
+                if len(parts) > 20 or decoded_bytes > 48 * 1024 * 1024:
+                    raise ValueError('Upload no more than 20 receipts at once, or use smaller files.')
+            except Exception as exc:
+                app.logger.warning('Multiple receipt upload rejected: %s', type(exc).__name__)
+                message = str(exc) if isinstance(exc, ValueError) else 'This file could not be read. Try a JPG, PNG, HEIC photo or unlocked PDF.'
+                return fail(f'{uploaded.filename[:200]}: {message} No files from this upload were saved.')
+        batch_id = hashlib.sha256(('multiple:' + ':'.join(source_digests)).encode()).hexdigest()
+        with closing(db()) as conn:
+            try:
+                run(conn, '''INSERT INTO fuel_receipt_batches(id,original_name,uploaded_at)
+                    VALUES (?,?,?) ON CONFLICT(id) DO NOTHING''',
+                    (batch_id, f'{len(uploads)} files uploaded together', datetime.now().isoformat()))
+                for number, (name, data, images, mime) in enumerate(parts, 1):
+                    digest = hashlib.sha256(data).hexdigest()
+                    run(conn, '''INSERT INTO fuel_receipts
+                        (id,digest,original_name,original_base64,mime,images_json,suggestions_json,uploaded_at)
+                        VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(digest) DO NOTHING''',
+                        (uuid.uuid4().hex, digest, name, base64.b64encode(data).decode('ascii'),
+                         mime, json.dumps(images), '{}', datetime.now().isoformat()))
+                    actual = run(conn, 'SELECT id FROM fuel_receipts WHERE digest=?', (digest,)).fetchone()
+                    run(conn, 'UPDATE fuel_receipts SET is_discarded=0 WHERE id=?', (actual['id'],))
+                    run(conn, '''INSERT INTO fuel_receipt_batch_pages(batch_id,page_no,receipt_id)
+                        VALUES (?,?,?) ON CONFLICT(batch_id,page_no) DO NOTHING''',
+                        (batch_id, number, actual['id']))
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                app.logger.exception('Could not save multiple receipt upload')
+                return fail('No partial upload was saved. Please try uploading these files again.', 409)
+        return redirect('/fuel/receipt-batches/' + batch_id)
+
     @app.route('/fuel/receipts/upload',methods=['POST'])
     def upload_receipt():
+        uploads = [item for item in request.files.getlist('file') if item.filename]
+        if len(uploads) > 1:
+            return upload_multiple(uploads)
         uploaded=request.files.get('file')
         if not uploaded or not uploaded.filename:
             return fail('Choose a receipt photo or PDF.')
