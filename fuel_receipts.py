@@ -34,11 +34,14 @@ def receipt_upload_controls():
         <p>Take a receipt photo here and upload it directly. It will be available on your PC for review. No email needed.</p>
         <section style='border:1px solid #b8cbee;border-radius:12px;padding:14px;margin:14px 0;'>
           <h2>Scan With Live Camera</h2>
+          <label for='receipt-scan-mode'>Receipt finish</label>
+          <select id='receipt-scan-mode'><option value='scan'>Document scan (black and white)</option><option value='color'>Original color photo</option></select>
+          <p class='muted'>Scan mode brightens the paper and increases text contrast. Fit the receipt in the frame; check faint print before uploading.</p>
           <button type='button' id='receipt-open-camera'>Open Live Camera</button>
           <video id='receipt-live-video' autoplay muted playsinline hidden style='width:100%;max-height:65vh;background:#111;'></video>
-          <button type='button' id='receipt-take-photo' hidden>Take Photo</button>
+          <button type='button' id='receipt-take-photo' hidden>Capture Receipt</button>
           <img id='receipt-live-photo' alt='Your receipt photo for review' hidden style='max-width:100%;max-height:65vh;'>
-          <button type='button' id='receipt-upload-photo' hidden>Upload This Photo</button>
+          <button type='button' id='receipt-upload-photo' hidden>Upload This Receipt</button>
           <button type='button' id='receipt-retake-photo' hidden>Retake Photo</button>
           <button type='button' id='receipt-close-camera' hidden>Close Camera</button>
           <p id='receipt-camera-status' role='status' aria-live='polite'></p>
@@ -73,9 +76,47 @@ def receipt_upload_controls():
         const open = byId('receipt-open-camera'), take = byId('receipt-take-photo');
         const upload = byId('receipt-upload-photo'), retake = byId('receipt-retake-photo');
         const close = byId('receipt-close-camera'), cameraStatus = byId('receipt-camera-status');
-        let stream = null, blob = null, photoUrl = null, cameraRequest = 0;
+        const scanMode = byId('receipt-scan-mode');
+        let stream = null, blob = null, photoUrl = null, cameraRequest = 0, capturedCanvas = null, previewRequest = 0;
         const stop = () => { if(stream) stream.getTracks().forEach(t => t.stop()); stream = null; video.srcObject = null; video.hidden = true; take.hidden = true; };
-        const clearPhoto = () => { if(photoUrl) URL.revokeObjectURL(photoUrl); photoUrl = null; blob = null; photo.hidden = true; upload.hidden = true; retake.hidden = true; };
+        const clearPhoto = () => { ++previewRequest; if(photoUrl) URL.revokeObjectURL(photoUrl); photoUrl = null; blob = null; capturedCanvas = null; photo.hidden = true; upload.hidden = true; retake.hidden = true; };
+        const renderReceipt = () => {
+          if(!capturedCanvas) return;
+          const request = ++previewRequest;
+          upload.disabled = true; blob = null;
+          const output = document.createElement('canvas');
+          output.width = capturedCanvas.width; output.height = capturedCanvas.height;
+          const ctx = output.getContext('2d'); ctx.drawImage(capturedCanvas,0,0);
+          if(scanMode.value === 'scan') {
+            const image = ctx.getImageData(0,0,output.width,output.height), pixels = image.data;
+            const histogram = new Uint32Array(256);
+            for(let i=0;i<pixels.length;i+=4) {
+              const gray = Math.round(.299*pixels[i]+.587*pixels[i+1]+.114*pixels[i+2]);
+              pixels[i]=pixels[i+1]=pixels[i+2]=gray; histogram[gray]++;
+            }
+            const count = output.width*output.height;
+            let low=0, high=255, sum=0;
+            for(let n=0;n<256;n++) { sum+=histogram[n]; if(sum>=count*.005) {low=n;break;} }
+            sum=0;
+            for(let n=255;n>=0;n--) {sum+=histogram[n];if(sum>=count*.02) {high=n;break;} }
+            const range = Math.max(32,high-low);
+            for(let i=0;i<pixels.length;i+=4) {
+              const normalized = Math.max(0,Math.min(1,(pixels[i]-low)/range));
+              const value = Math.round(255*Math.pow(normalized,.85));
+              pixels[i]=pixels[i+1]=pixels[i+2]=value;
+            }
+            ctx.putImageData(image,0,0);
+          }
+          output.toBlob(result => {
+            if(request !== previewRequest) return;
+            if(!result) { cameraStatus.textContent = 'Could not prepare the receipt. Retake it and try again.'; return; }
+            if(photoUrl) URL.revokeObjectURL(photoUrl);
+            blob = result; photoUrl = URL.createObjectURL(blob); photo.src = photoUrl;
+            photo.hidden = false; upload.hidden = false; upload.disabled = false; retake.hidden = false;
+            cameraStatus.textContent = scanMode.value === 'scan' ? 'Document scan ready. Check faint numbers; switch to Original color photo if needed.' : 'Original photo ready. Check that all receipt details are readable.';
+          },'image/jpeg',.94);
+        };
+        scanMode.addEventListener('change',renderReceipt);
         const startCamera = async () => {
           const request = ++cameraRequest;
           stop(); clearPhoto(); open.disabled = true; close.hidden = false;
@@ -86,7 +127,7 @@ def receipt_upload_controls():
             if(request !== cameraRequest) { captured.getTracks().forEach(t => t.stop()); return; }
             stream = captured; video.srcObject = stream; video.hidden = false;
             await video.play(); take.hidden = false;
-            cameraStatus.textContent = 'Fit the entire receipt in the picture, then tap Take Photo.';
+            cameraStatus.textContent = 'Fit the entire receipt in the picture, then tap Capture Receipt.';
           } catch(error) {
             if(request !== cameraRequest) return;
             stop();
@@ -103,27 +144,21 @@ def receipt_upload_controls():
           const scale = Math.min(1,2600/Math.max(video.videoWidth,video.videoHeight));
           canvas.width = Math.round(video.videoWidth*scale); canvas.height = Math.round(video.videoHeight*scale);
           canvas.getContext('2d').drawImage(video,0,0,canvas.width,canvas.height);
-          canvas.toBlob(result => {
-            take.disabled = false;
-            if(!result) { cameraStatus.textContent = 'Could not take the photo. Try again.'; return; }
-            blob = result; photoUrl = URL.createObjectURL(blob); photo.src = photoUrl;
-            photo.hidden = false; upload.hidden = false; retake.hidden = false; stop();
-            cameraStatus.textContent = 'Check that the receipt is readable, then upload it.';
-          }, 'image/jpeg', .92);
+          capturedCanvas = canvas; take.disabled = false; stop(); renderReceipt();
         });
         upload.addEventListener('click', async () => {
           if(!blob) return;
-          upload.disabled = true; retake.disabled = true; close.disabled = true; open.disabled = true;
+          upload.disabled = true; retake.disabled = true; close.disabled = true; open.disabled = true; scanMode.disabled = true;
           cameraStatus.textContent = 'Uploading your receipt. Keep this page open.';
           try {
-            const data = new FormData(); data.append('file',blob,'camera-receipt-'+Date.now()+'.jpg');
+            const data = new FormData(); data.append('file',blob,(scanMode.value === 'scan' ? 'receipt-scan-' : 'camera-receipt-')+Date.now()+'.jpg');
             const response = await fetch('/fuel/receipts/upload',{method:'POST',body:data,credentials:'same-origin'});
             if(!response.ok || !response.redirected) throw new Error('upload');
             const destination = new URL(response.url);
             if(destination.origin !== location.origin || !destination.pathname.startsWith('/fuel/receipts/')) throw new Error('response');
             location.assign(destination.href);
-          } catch(error) { cameraStatus.textContent = 'Photo not uploaded. Your photo is still shown here. Check your connection and tap Upload This Photo again.'; }
-          finally { upload.disabled = false; retake.disabled = false; close.disabled = false; open.disabled = false; }
+          } catch(error) { cameraStatus.textContent = 'Receipt not uploaded. It is still shown here. Check your connection and tap Upload This Receipt again.'; }
+          finally { upload.disabled = false; retake.disabled = false; close.disabled = false; open.disabled = false; scanMode.disabled = false; }
         });
         window.addEventListener('pagehide', () => { ++cameraRequest; stop(); });
         const status = document.getElementById('receipt-upload-status');
