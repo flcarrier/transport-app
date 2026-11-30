@@ -32,6 +32,17 @@ def receipt_upload_controls():
       </style>
       <div class='receipt-upload'>
         <p>Take a receipt photo here and upload it directly. It will be available on your PC for review. No email needed.</p>
+        <section style='border:1px solid #b8cbee;border-radius:12px;padding:14px;margin:14px 0;'>
+          <h2>Scan With Live Camera</h2>
+          <button type='button' id='receipt-open-camera'>Open Live Camera</button>
+          <video id='receipt-live-video' autoplay muted playsinline hidden style='width:100%;max-height:65vh;background:#111;'></video>
+          <button type='button' id='receipt-take-photo' hidden>Take Photo</button>
+          <img id='receipt-live-photo' alt='Your receipt photo for review' hidden style='max-width:100%;max-height:65vh;'>
+          <button type='button' id='receipt-upload-photo' hidden>Upload This Photo</button>
+          <button type='button' id='receipt-retake-photo' hidden>Retake Photo</button>
+          <button type='button' id='receipt-close-camera' hidden>Close Camera</button>
+          <p id='receipt-camera-status' role='status' aria-live='polite'></p>
+        </section>
         <form method='post' action='/fuel/receipts/upload' enctype='multipart/form-data'>
           <h2>Take Receipt Photo</h2>
           <label for='receipt-camera'>Tap Choose File below to open your camera</label>
@@ -57,6 +68,64 @@ def receipt_upload_controls():
       </div>
       <script>
       (() => {
+        const byId = id => document.getElementById(id);
+        const video = byId('receipt-live-video'), photo = byId('receipt-live-photo');
+        const open = byId('receipt-open-camera'), take = byId('receipt-take-photo');
+        const upload = byId('receipt-upload-photo'), retake = byId('receipt-retake-photo');
+        const close = byId('receipt-close-camera'), cameraStatus = byId('receipt-camera-status');
+        let stream = null, blob = null, photoUrl = null, cameraRequest = 0;
+        const stop = () => { if(stream) stream.getTracks().forEach(t => t.stop()); stream = null; video.srcObject = null; video.hidden = true; take.hidden = true; };
+        const clearPhoto = () => { if(photoUrl) URL.revokeObjectURL(photoUrl); photoUrl = null; blob = null; photo.hidden = true; upload.hidden = true; retake.hidden = true; };
+        const startCamera = async () => {
+          const request = ++cameraRequest;
+          stop(); clearPhoto(); open.disabled = true; close.hidden = false;
+          cameraStatus.textContent = 'Opening camera. Choose Allow if Safari asks for camera access.';
+          try {
+            if(!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) throw new Error('unsupported');
+            const captured = await navigator.mediaDevices.getUserMedia({audio:false, video:{facingMode:{ideal:'environment'},width:{ideal:1920},height:{ideal:2560}}});
+            if(request !== cameraRequest) { captured.getTracks().forEach(t => t.stop()); return; }
+            stream = captured; video.srcObject = stream; video.hidden = false;
+            await video.play(); take.hidden = false;
+            cameraStatus.textContent = 'Fit the entire receipt in the picture, then tap Take Photo.';
+          } catch(error) {
+            if(request !== cameraRequest) return;
+            stop();
+            cameraStatus.textContent = error.name === 'NotAllowedError' ? 'Safari blocked camera access. Tap the page settings icon beside the address, open Website Settings, and allow Camera, then try again.' : error.name === 'NotFoundError' ? 'No camera was found. Use Choose Photos or Files below.' : 'The camera could not open. Open this link directly in Safari over HTTPS, check camera permission, and try again. You can also use the photo option below.';
+          } finally { if(request === cameraRequest) open.disabled = false; }
+        };
+        open.addEventListener('click', startCamera);
+        retake.addEventListener('click', startCamera);
+        close.addEventListener('click', () => { ++cameraRequest; stop(); clearPhoto(); open.disabled = false; close.hidden = true; cameraStatus.textContent = 'Camera closed.'; });
+        take.addEventListener('click', () => {
+          if(!video.videoWidth || !video.videoHeight) { cameraStatus.textContent = 'Wait for the camera picture, then try again.'; return; }
+          take.disabled = true;
+          const canvas = document.createElement('canvas');
+          const scale = Math.min(1,2600/Math.max(video.videoWidth,video.videoHeight));
+          canvas.width = Math.round(video.videoWidth*scale); canvas.height = Math.round(video.videoHeight*scale);
+          canvas.getContext('2d').drawImage(video,0,0,canvas.width,canvas.height);
+          canvas.toBlob(result => {
+            take.disabled = false;
+            if(!result) { cameraStatus.textContent = 'Could not take the photo. Try again.'; return; }
+            blob = result; photoUrl = URL.createObjectURL(blob); photo.src = photoUrl;
+            photo.hidden = false; upload.hidden = false; retake.hidden = false; stop();
+            cameraStatus.textContent = 'Check that the receipt is readable, then upload it.';
+          }, 'image/jpeg', .92);
+        });
+        upload.addEventListener('click', async () => {
+          if(!blob) return;
+          upload.disabled = true; retake.disabled = true; close.disabled = true; open.disabled = true;
+          cameraStatus.textContent = 'Uploading your receipt. Keep this page open.';
+          try {
+            const data = new FormData(); data.append('file',blob,'camera-receipt-'+Date.now()+'.jpg');
+            const response = await fetch('/fuel/receipts/upload',{method:'POST',body:data,credentials:'same-origin'});
+            if(!response.ok || !response.redirected) throw new Error('upload');
+            const destination = new URL(response.url);
+            if(destination.origin !== location.origin || !destination.pathname.startsWith('/fuel/receipts/')) throw new Error('response');
+            location.assign(destination.href);
+          } catch(error) { cameraStatus.textContent = 'Photo not uploaded. Your photo is still shown here. Check your connection and tap Upload This Photo again.'; }
+          finally { upload.disabled = false; retake.disabled = false; close.disabled = false; open.disabled = false; }
+        });
+        window.addEventListener('pagehide', () => { ++cameraRequest; stop(); });
         const status = document.getElementById('receipt-upload-status');
         document.querySelectorAll('.receipt-upload form').forEach(form => {
           const input = form.querySelector('input[type=file]');
