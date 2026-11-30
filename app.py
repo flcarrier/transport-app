@@ -167,6 +167,7 @@ BASE_HTML = """
     <a href="/driver-loads">Driver Load Report</a>
     <a href="/company-report">Company Report</a>
     <a href="/fuel">Fuel Reports</a>
+    <a href="/fuel/reconciliation">Card Reconciliation</a>
   </div>
   <hr>
   {{ body|safe }}
@@ -3399,6 +3400,8 @@ fuel_driver_fields, fuel_report_section = register_fuel(
     app, db, query, query_one, execute, normalize_sql, page, html_attr, USE_POSTGRES)
 from fuel_receipts import register_receipts
 register_receipts(app, db, query, query_one, execute, normalize_sql, page, html_attr, USE_POSTGRES)
+from card_reconciliation import register_reconciliation
+register_reconciliation(app, db, query, query_one, execute, normalize_sql, page, html_attr, USE_POSTGRES)
 from driver_statement import register_statements
 statement_driver_fields, statement_report_controls, statement_data, save_statement_miles = register_statements(
     app, query, query_one, execute, page, html_attr, USE_POSTGRES, driver_trip_total_miles)

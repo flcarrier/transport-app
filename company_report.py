@@ -29,6 +29,17 @@ def company_totals(loads, fuel, start):
                 earlier_cost=Decimal(sum(r['cents'] for r in earlier))/100)
 
 
+
+def fuel_mileage_comparison(pay, gallons):
+    # Mileage completeness is independent of whether a driver's pay rate is set.
+    miles=pay['miles'] if all(item['total_miles'] is not None for item in pay['items']) else None
+    expected=miles/Decimal('6') if miles is not None else None
+    difference=(gallons-expected).quantize(Decimal('.001'),rounding=ROUND_HALF_UP) if expected is not None else None
+    if difference==0:difference=Decimal('0.000')
+    return dict(paid_miles=miles,gallons_at_six_mpg=expected,fuel_gallon_difference=difference,
+                fuel_difference_color=('#b91c1c' if difference<0 else '#15803d' if difference>0 else '#444444') if difference is not None else '#444444')
+
+
 def register_company_report(app,query,query_one,page,esc,controls,statement_data,save_miles):
     def error(message):
         return page(f"<div class='card'><h1>Company Report</h1><p role='alert'>{esc(message)}</p><a href='/company-report'>Back to Company Report</a></div>"),400
@@ -42,6 +53,7 @@ def register_company_report(app,query,query_one,page,esc,controls,statement_data
             ORDER BY f.purchased_on,f.transaction_no,f.id''',(driver['id'],driver['fuel_card'] or '',end,start))]
         company=company_totals(loads,fuel,start)
         pay=calculate(trips,info['pay_rate'],adjustments)
+        company.update(fuel_mileage_comparison(pay,company['gallons']))
         company['total_costs']=(pay['check']+company['fuel_cost']) if pay['check'] is not None else None
         company['balance']=(company['confirmation_total']-company['total_costs']) if company['confirmation_total'] is not None and company['total_costs'] is not None else None
         info['report_title']='Company Report'
@@ -84,6 +96,16 @@ def register_company_report(app,query,query_one,page,esc,controls,statement_data
                      ('Total costs (driver check + fuel)',money(company['total_costs'])),
                      ('Company balance after costs',money(company['balance']))]
             totals=''.join(f'<tr><th>{label}</th><td>{value}</td></tr>' for label,value in summary)
+            fmt_gallons=lambda value:f"{value:,.3f}" if value is not None else 'Incomplete - missing trip miles'
+            fmt_miles=lambda value:f"{value:,.2f}" if value is not None else 'Incomplete - missing trip miles'
+            difference=company['fuel_gallon_difference']
+            difference_text=(f"{difference:+,.3f}" if difference else '0.000') if difference is not None else 'Incomplete - missing trip miles'
+            comparison=f"""<h2>Fuel Mileage Comparison</h2><table>
+              <tr><th>Total miles paid to driver (loaded + empty)</th><td>{fmt_miles(company['paid_miles'])}</td></tr>
+              <tr><th>Gallon allowance at 6 miles per gallon</th><td>{fmt_gallons(company['gallons_at_six_mpg'])}</td></tr>
+              <tr><th>Fuel gallons in this report</th><td>{company['gallons']:,.3f}</td></tr>
+              <tr><th>Gallons difference (used minus allowance)</th><td id='fuel-gallon-difference' style='color:{company['fuel_difference_color']};font-weight:bold;'>{difference_text} gallons</td></tr></table>
+              <p>Difference = fuel gallons in this report - (total paid miles / 6). Report fuel includes earlier unreported purchases. Gallons are recorded purchases, not a tank measurement. Negative is red; positive is green; zero is neutral.</p>"""
             miles=''
             for load,trip in zip(loads,pay['items']):
                 fmt=lambda x:f'{x:,.2f}' if x is not None else 'Not set'
@@ -102,7 +124,7 @@ def register_company_report(app,query,query_one,page,esc,controls,statement_data
                 fuel_rows+=f"<tr><td>{esc(row['purchased_on'])}</td><td>{esc(row['transaction_no'])}</td><td>{esc(row['merchant'])}<br>{esc(row['location'])}</td><td>{esc(row['gallons'])}</td><td>{money(Decimal(row['cents'])/100)}</td><td>{'Earlier unreported fuel' if row['purchased_on']<start else 'Within date range'}</td><td>{receipt}</td></tr>"
             rate=f"${pay['rate']:.4f} per mile" if pay['rate'] is not None else 'Not set in driver profile'
             report=f"""<div class='card'><h2>{esc(driver['name'])} — Company Report</h2><p>{start} through {end} · Driver rate: {rate}</p>
-              <table>{totals}</table><p>Confirmation amounts use each load's saved rate; they do not indicate whether the broker has paid.</p>
+              <table>{totals}</table>{comparison}<p>Confirmation amounts use each load's saved rate; they do not indicate whether the broker has paid.</p>
               <p>Fuel totals include {money(company['earlier_cost'])} and {company['earlier_gallons']:,.3f} gallons of earlier unreported fuel.
               Fuel is shown separately and does not reduce the driver check amount.</p>
               <p>Company balance = total confirmation amounts − driver check amount − total fuel cost. The driver check already includes credits and deductions, so those adjustments are not counted twice. Other company expenses are not recorded in this report.</p>

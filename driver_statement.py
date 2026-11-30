@@ -306,7 +306,19 @@ def render_statement(info, trips, adjustments):
                  ['Earlier unreported fuel cost',money(company['earlier_cost'])],
                  ['Total costs (driver check + fuel)',money(company['total_costs'])],
                  ['Company balance after costs',money(company['balance'])]]
-        story += [grid([[p(label),p(value)] for label,value in summary],[382,170],header=False),Spacer(1,8),
+        difference=company['fuel_gallon_difference']
+        difference_text=(f"{difference:+,.3f}" if difference else '0.000') if difference is not None else 'Incomplete - missing trip miles'
+        miles_text=f"{company['paid_miles']:,.2f}" if company['paid_miles'] is not None else 'Incomplete - missing trip miles'
+        allowance_text=f"{company['gallons_at_six_mpg']:,.3f}" if company['gallons_at_six_mpg'] is not None else 'Incomplete - missing trip miles'
+        styles['fuel_difference']=ParagraphStyle('fuel_difference',parent=styles['normal'],fontName='Helvetica-Bold',textColor=colors.HexColor(company['fuel_difference_color']))
+        comparison=[['Total miles paid to driver (loaded + empty)',miles_text],
+                    ['Gallon allowance at 6 miles per gallon',allowance_text],
+                    ['Fuel gallons in this report',f"{company['gallons']:,.3f}"],
+                    ['Gallons difference (used minus allowance)',f'{difference_text} gallons']]
+        story += [grid([[p(label),p(value)] for label,value in summary],[382,170],header=False),Spacer(1,10),
+                  KeepTogether([p('Fuel Mileage Comparison','header'),Spacer(1,6),
+                  grid([[p(label),p(value,'fuel_difference' if n==3 else 'normal')] for n,(label,value) in enumerate(comparison)],[382,170],header=False),Spacer(1,6),
+                  p('Difference = fuel gallons in this report - (total paid miles / 6). Includes earlier unreported purchases. Gallons are recorded purchases, not a tank measurement. Negative is red; positive is green; zero is neutral.','small')]),Spacer(1,8),
                   p('Confirmation amounts are the saved load rates, not confirmation of broker payment. Fuel is shown separately and does not reduce the driver check amount.','small'),
                   p('Company balance = confirmation amounts minus driver check amount minus fuel cost. Driver credits/deductions are already included in the check. Other company expenses are not recorded here.','small'),
                   p(f"Fuel totals include earlier unreported purchases: {company['earlier_gallons']:,.3f} gallons / {money(company['earlier_cost'])}.",'small'),Spacer(1,12),

@@ -1,0 +1,287 @@
+"""Credit-card statement evidence and receipt reconciliation, separate from fuel charges."""
+import csv
+import hashlib
+import json
+import re
+import uuid
+from collections import Counter
+from contextlib import closing
+from datetime import datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from io import StringIO
+from flask import request, redirect, send_file
+from io import BytesIO
+
+HEADERS={'Status','Date','Description','Debit','Credit','Member Name'}
+
+
+def parse_statement(data):
+    if not data or len(data)>2*1024*1024:raise ValueError('Choose a CSV statement under 2 MB.')
+    try:text=data.decode('utf-8-sig')
+    except UnicodeDecodeError:text=data.decode('cp1252')
+    reader=csv.DictReader(StringIO(text,newline=''))
+    if not HEADERS.issubset(set(reader.fieldnames or [])):
+        raise ValueError('This upload needs Status, Date, Description, Debit, Credit, and Member Name columns.')
+    entries=[]
+    for line,row in enumerate(reader,2):
+        if line>5001:raise ValueError('Use a statement with at most 5,000 entries.')
+        if not any(v for v in row.values()):continue
+        try:
+            date=datetime.strptime(row['Date'].strip(),'%m/%d/%Y').date().isoformat()
+            def cents(value,credit=False):
+                value=Decimal((value or '0').replace(',','').replace('$','').strip() or '0')
+                if not value.is_finite() or abs(value)>10000000 or value!=value.quantize(Decimal('.01')) or (not credit and value<0):raise ValueError()
+                return int(abs(value)*100)
+            debit=cents(row['Debit']);credit=cents(row['Credit'],True)
+            if bool(debit)==bool(credit):raise ValueError()
+            desc=row['Description'].strip();member=row['Member Name'].strip();status=row['Status'].strip()
+            if not desc or not member or max(len(desc),len(member),len(status))>1000:raise ValueError()
+        except (ValueError,TypeError,KeyError,InvalidOperation,AttributeError):
+            raise ValueError(f'Check the date, debit/credit amounts, description and member on CSV line {line}.')
+        entries.append(dict(line_no=line,date=date,description=desc,member=member,status=status,debit_cents=debit,credit_cents=credit,fuel=bool(re.search(r"\b(?:pilot|flying\s*j|love'?s|petro|diesel|fuel|speedway|u-gas|shell|chevron|exxon|sunoco|racetrac|raceway|wawa|truck\s*stop)\b",desc,re.I))))
+    if not entries:raise ValueError('This statement has no transactions.')
+    return entries
+
+
+def member_key(name):return re.sub(r'\s+',' ',name.strip()).lower()
+
+def station_family(text):
+    text=str(text).lower()
+    for name,pattern in [('pilot',r'\bpilot\b'),('flying j',r'\bflying\s*j\b'),('loves',r"\blove'?s\b")]:
+        if re.search(pattern,text):return name
+    return re.sub(r'[^a-z0-9]','',text)
+
+def snapshot(tx,driver):
+    return hashlib.sha256(json.dumps([str(tx['id']),str(tx['driver_id']),tx['purchased_on'],tx['cents'],str(tx['gallons']),tx['merchant'],driver],default=str).encode()).hexdigest()
+
+
+def reconcile(entries,receipts,mapping,reviews):
+    receipts={r['id']:dict(r) for r in receipts}
+    used={r['transaction_id']:r['entry_id'] for r in reviews if r['decision']=='matched' and r['transaction_id']}
+    reviewed={r['entry_id']:r for r in reviews}
+    by_driver={};by_exact={}
+    for tx in receipts.values():
+        by_driver.setdefault(tx['driver_id'],[]).append(tx)
+        by_exact.setdefault((tx['purchased_on'],tx['cents'],station_family(tx['merchant'])),[]).append(tx)
+    charge_counts=Counter((mapping.get(member_key(r['member'])),r['date'],r['debit_cents']) for r in entries)
+    output=[]
+    for entry in entries:
+        row=dict(entry);driver=mapping.get(member_key(row['member']));row['driver_id']=driver
+        review=reviewed.get(row['id']);row['candidates']=[];row['receipt']=None
+        if review and review['decision']=='ignored':row['result']='Excluded';row['note']=review['note']
+        elif row['credit_cents']:row['result']='Credit / payment';row['note']='Not a fuel purchase. Review refunds/payments separately.'
+        elif review and review['decision']=='matched':
+            tx=receipts.get(review['transaction_id']);row['receipt']=tx
+            row['result']='Matched' if tx and review['fingerprint']==snapshot(tx,driver) else 'Recheck match'
+            row['note']=review['note'] if row['result']=='Matched' else 'The receipt or driver assignment changed. Review this match again.'
+        elif not driver:row['result']='Assign driver';row['note']='Assign this statement member to a driver first.'
+        elif row['status'].lower() not in ('cleared','posted','settled'):row['result']='Pending / review';row['note']='This charge is not marked cleared/posted.'
+        else:
+            candidates=[]
+            for tx in by_driver.get(driver,[]):
+                gap=abs((datetime.fromisoformat(tx['purchased_on'])-datetime.fromisoformat(row['date'])).days)
+                same_station=station_family(tx['merchant'])==station_family(row['description'])
+                if gap<=3 and (tx['cents']==row['debit_cents'] or same_station):
+                    available=tx['id'] not in used or used[tx['id']]==row['id']
+                    exact=gap==0 and tx['cents']==row['debit_cents'] and same_station
+                    candidates.append(dict(tx,available=available,exact=exact,gap=gap))
+            candidates.sort(key=lambda r:(not r['exact'],not r['available'],r['gap'],abs(r['cents']-row['debit_cents']),r['id']))
+            own_candidates=bool(candidates)
+            for tx in by_exact.get((row['date'],row['debit_cents'],station_family(row['description'])),[]):
+                if tx['driver_id']!=driver:
+                    candidates.append(dict(tx,available=False,exact=False,gap=0,wrong_driver=True))
+            row['candidates']=candidates[:8]
+            exact=[t for t in candidates if t['exact'] and t['available']]
+            competing=charge_counts[(driver,row['date'],row['debit_cents'])]-1
+            if len(exact)==1 and not competing:row['result']='Receipt found - confirm';row['note']='Driver, date, amount and station agree. Confirm before marking reconciled.'
+            elif candidates and not own_candidates:row['result']='Driver mismatch / review';row['note']='A matching approved receipt belongs to another driver. Review the statement assignment or correct the receipt before matching.'
+            elif candidates:row['result']='Possible match / review';row['note']='Check date, amount, station and whether the receipt was already used.'
+            elif row['fuel']:row['result']='Missing receipt';row['note']='No approved scanned receipt was found for this fuel charge.'
+            else:row['result']='Classify / review';row['note']='Not recognized as a fuel station. Mark as fuel or exclude it after checking.'
+        output.append(row)
+    return output
+
+
+def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,esc,postgres):
+    execute('''CREATE TABLE IF NOT EXISTS card_statement_batches(id TEXT PRIMARY KEY,original_name TEXT NOT NULL,uploaded_at TEXT NOT NULL)''')
+    execute('''CREATE TABLE IF NOT EXISTS card_statement_entries(id TEXT PRIMARY KEY,batch_id TEXT NOT NULL,line_no INTEGER NOT NULL,
+        purchased_on TEXT NOT NULL,description TEXT NOT NULL,member_name TEXT NOT NULL,status TEXT NOT NULL,
+        debit_cents INTEGER NOT NULL,credit_cents INTEGER NOT NULL,is_fuel INTEGER NOT NULL,UNIQUE(batch_id,line_no))''')
+    execute('''CREATE TABLE IF NOT EXISTS card_statement_members(member_key TEXT PRIMARY KEY,member_name TEXT NOT NULL,driver_id INTEGER,updated_at TEXT NOT NULL)''')
+    execute('''CREATE TABLE IF NOT EXISTS card_statement_reviews(entry_id TEXT PRIMARY KEY,decision TEXT NOT NULL,transaction_id TEXT UNIQUE,
+        fingerprint TEXT,note TEXT NOT NULL,reviewed_at TEXT NOT NULL)''')
+    execute('''CREATE TABLE IF NOT EXISTS card_statement_events(id TEXT PRIMARY KEY,batch_id TEXT NOT NULL,entry_id TEXT,
+        action TEXT NOT NULL,details_json TEXT NOT NULL,created_at TEXT NOT NULL)''')
+    def run(conn,sql,args=()):
+        cur=conn.cursor();cur.execute(normalize_sql(sql) if postgres else sql,args);return cur
+    def fail(message,code=400):return page(f"<div class='card'><h1>Card Statement Reconciliation</h1><p role='alert'>{esc(message)}</p><a href='/fuel/reconciliation'>Back to statements</a></div>"),code
+    def rows_for(batch):
+        entries=[dict(r,id=r['id'],date=r['purchased_on'],member=r['member_name'],fuel=r['is_fuel']) for r in query('SELECT * FROM card_statement_entries WHERE batch_id=? ORDER BY line_no',(batch,))]
+        receipts=[dict(r) for r in query('''SELECT f.*,d.name AS driver_name FROM fuel_transactions f LEFT JOIN drivers d ON d.id=f.driver_id
+            JOIN fuel_receipts r ON r.id=f.receipt_id AND r.transaction_id=f.id WHERE f.receipt_id IS NOT NULL''')]
+        mapping={r['member_key']:r['driver_id'] for r in query('SELECT * FROM card_statement_members')}
+        reviews=[dict(r) for r in query('SELECT * FROM card_statement_reviews')]
+        return reconcile(entries,receipts,mapping,reviews)
+    @app.get('/fuel/reconciliation')
+    def statement_home():
+        batches=query('SELECT * FROM card_statement_batches ORDER BY uploaded_at DESC')
+        history=''.join(f"<li><a href='/fuel/reconciliation/{r['id']}'>{esc(r['original_name'])}</a> - {esc(r['uploaded_at'])}</li>" for r in batches)
+        return page(f"""<div class='card'><h1>Card Statement Reconciliation</h1>
+          <p>Upload the driver credit-card CSV, assign each Member Name to a driver, then compare charges with approved scanned receipts. Statement uploads do not create fuel purchases or change driver pay.</p>
+          <form method='post' action='/fuel/reconciliation/upload' enctype='multipart/form-data'>
+          <label>Credit-card statement CSV<input name='file' type='file' accept='.csv' required></label><button>Upload Statement</button></form>
+          <p>Supports Status, Date, Description, Debit, Credit, and Member Name. This export has no card numbers; driver assignments must be reviewed.</p>
+          <h2>Uploaded Statements</h2><ul>{history or '<li>No statements uploaded yet.</li>'}</ul></div>""")
+    @app.post('/fuel/reconciliation/upload')
+    def statement_upload():
+        upload=request.files.get('file')
+        try:
+            if not upload or not upload.filename or not upload.filename.lower().endswith('.csv'):raise ValueError('Choose a CSV statement.')
+            data=upload.read(2*1024*1024+1);entries=parse_statement(data);batch=hashlib.sha256(data).hexdigest()
+            with closing(db()) as conn:
+                try:
+                    now=datetime.now().isoformat()
+                    inserted=run(conn,'INSERT INTO card_statement_batches(id,original_name,uploaded_at) VALUES (?,?,?) ON CONFLICT(id) DO NOTHING',(batch,upload.filename,now)).rowcount
+                    if inserted:
+                        for row in entries:
+                            run(conn,'''INSERT INTO card_statement_entries(id,batch_id,line_no,purchased_on,description,member_name,status,debit_cents,credit_cents,is_fuel)
+                                VALUES (?,?,?,?,?,?,?,?,?,?)''',(uuid.uuid4().hex,batch,row['line_no'],row['date'],row['description'],row['member'],row['status'],row['debit_cents'],row['credit_cents'],int(row['fuel'])))
+                    conn.commit()
+                except Exception:conn.rollback();raise
+            return redirect('/fuel/reconciliation/'+batch)
+        except ValueError as exc:return fail(str(exc))
+        except Exception:app.logger.exception('Statement import failed');return fail('The statement could not be imported. Please try again.',409)
+    @app.post('/fuel/reconciliation/<batch>/members')
+    def statement_members(batch):
+        if not query_one('SELECT id FROM card_statement_batches WHERE id=?',(batch,)):return fail('Statement not found.',404)
+        members=sorted({r['member_name'] for r in query('SELECT member_name FROM card_statement_entries WHERE batch_id=?',(batch,))})
+        try:
+            assignments=[]
+            for n,member in enumerate(members):
+                raw=request.form.get('member_'+str(n),'')
+                driver=int(raw) if raw.isdigit() else None
+                if raw and (driver is None or not query_one('SELECT id FROM drivers WHERE id=? AND COALESCE(is_deleted,0)=0',(driver,))):raise ValueError('Choose an active driver or leave the member unassigned.')
+                assignments.append((member_key(member),member,driver))
+            with closing(db()) as conn:
+                try:
+                    now=datetime.now().isoformat()
+                    for key,member,driver in assignments:
+                        run(conn,'''INSERT INTO card_statement_members(member_key,member_name,driver_id,updated_at) VALUES (?,?,?,?)
+                            ON CONFLICT(member_key) DO UPDATE SET driver_id=excluded.driver_id,updated_at=excluded.updated_at''',(key,member,driver,now))
+                    run(conn,'INSERT INTO card_statement_events(id,batch_id,action,details_json,created_at) VALUES (?,?,?,?,?)',(uuid.uuid4().hex,batch,'driver assignments',json.dumps(assignments),now))
+                    conn.commit()
+                except Exception:conn.rollback();raise
+            return redirect('/fuel/reconciliation/'+batch)
+        except ValueError as exc:return fail(str(exc))
+    @app.post('/fuel/reconciliation/<batch>/entries/<entry>/review')
+    def statement_review(batch,entry):
+        charge=query_one('SELECT * FROM card_statement_entries WHERE id=? AND batch_id=?',(entry,batch))
+        if not charge:return fail('Statement entry not found.',404)
+        action=request.form.get('action');note=request.form.get('note','').strip()[:1000]
+        try:
+            with closing(db()) as conn:
+                try:
+                    if not postgres:conn.execute('BEGIN IMMEDIATE')
+                    # Lock a charge while changing its reconciliation, and a receipt before using it.
+                    current=run(conn,'SELECT * FROM card_statement_entries WHERE id=?'+(' FOR UPDATE' if postgres else ''),(entry,)).fetchone()
+                    if action=='fuel':
+                        run(conn,'UPDATE card_statement_entries SET is_fuel=1 WHERE id=?',(entry,))
+                    elif action=='reset':run(conn,'DELETE FROM card_statement_reviews WHERE entry_id=?',(entry,))
+                    elif action in ('matched','ignored'):
+                        txid=None;fingerprint=None
+                        if action=='ignored':
+                            if not note:raise ValueError('Enter a reason for excluding this charge, such as restaurant, interest or duplicate export.')
+                        else:
+                            if request.form.get('confirmed')!='yes':raise ValueError('Review the charge and receipt, then check the confirmation box.')
+                            if charge['credit_cents']:raise ValueError('A credit/payment cannot be matched as a fuel purchase.')
+                            mapping=run(conn,'SELECT driver_id FROM card_statement_members WHERE member_key=?',(member_key(charge['member_name']),)).fetchone()
+                            if not mapping or not mapping['driver_id']:raise ValueError('Assign the statement member to a driver first.')
+                            txid=request.form.get('transaction_id','')
+                            tx=run(conn,'SELECT * FROM fuel_transactions WHERE id=? AND receipt_id IS NOT NULL'+(' FOR UPDATE' if postgres else ''),(txid,)).fetchone()
+                            if not tx or tx['driver_id']!=mapping['driver_id']:raise ValueError('Choose an approved receipt for the assigned driver.')
+                            if not run(conn,'SELECT id FROM fuel_receipts WHERE id=? AND transaction_id=?',(tx['receipt_id'],tx['id'])).fetchone():raise ValueError('This receipt is not approved.')
+                            if (tx['cents']!=charge['debit_cents'] or tx['purchased_on']!=charge['purchased_on']) and not note:raise ValueError('Explain the date or amount difference before confirming this match.')
+                            occupied=run(conn,'SELECT entry_id FROM card_statement_reviews WHERE transaction_id=? AND entry_id!=?',(txid,entry)).fetchone()
+                            if occupied:raise ValueError('That receipt is already reconciled to another charge. Review the other match or exclude an overlapping statement entry.')
+                            fingerprint=snapshot(tx,mapping['driver_id'])
+                        run(conn,'''INSERT INTO card_statement_reviews(entry_id,decision,transaction_id,fingerprint,note,reviewed_at) VALUES (?,?,?,?,?,?)
+                            ON CONFLICT(entry_id) DO UPDATE SET decision=excluded.decision,transaction_id=excluded.transaction_id,fingerprint=excluded.fingerprint,note=excluded.note,reviewed_at=excluded.reviewed_at''',
+                            (entry,action,txid,fingerprint,note,datetime.now().isoformat()))
+                    else:raise ValueError('Choose a reconciliation action.')
+                    run(conn,'INSERT INTO card_statement_events(id,batch_id,entry_id,action,details_json,created_at) VALUES (?,?,?,?,?,?)',(uuid.uuid4().hex,batch,entry,action,json.dumps(dict(note=note,receipt=request.form.get('transaction_id',''))),datetime.now().isoformat()))
+                    conn.commit()
+                except Exception:conn.rollback();raise
+            return redirect('/fuel/reconciliation/'+batch+'#entry-'+entry)
+        except ValueError as exc:return fail(str(exc))
+        except Exception:app.logger.exception('Reconciliation failed');return fail('The match could not be saved. Refresh and review whether the receipt was already used.',409)
+    @app.get('/fuel/reconciliation/<batch>/missing.csv')
+    def missing_csv(batch):
+        if not query_one('SELECT id FROM card_statement_batches WHERE id=?',(batch,)):return fail('Statement not found.',404)
+        drivers={r['id']:r['name'] for r in query('SELECT id,name FROM drivers')}
+        stream=StringIO(newline='');writer=csv.writer(stream);writer.writerow(['Driver','Statement member','Date','Station / description','Amount','Status'])
+        def safe(value):
+            value=str(value);return "'"+value if value.lstrip().startswith(('=','+','-','@')) else value
+        for row in rows_for(batch):
+            if row['result']=='Missing receipt':writer.writerow([safe(drivers.get(row['driver_id'],'')),safe(row['member']),row['date'],safe(row['description']),f"{row['debit_cents']/100:.2f}",row['result']])
+        return send_file(BytesIO(stream.getvalue().encode('utf-8-sig')),mimetype='text/csv',as_attachment=True,download_name='missing-fuel-receipts.csv')
+    @app.get('/fuel/reconciliation/<batch>')
+    def statement_view(batch):
+        record=query_one('SELECT * FROM card_statement_batches WHERE id=?',(batch,))
+        if not record:return fail('Statement not found.',404)
+        rows=rows_for(batch);drivers=query('SELECT id,name,is_deleted FROM drivers ORDER BY name');names={d['id']:d['name'] for d in drivers}
+        mapping={r['member_key']:r['driver_id'] for r in query('SELECT * FROM card_statement_members')}
+        members=sorted({r['member'] for r in rows});assignment=''
+        for n,member in enumerate(members):
+            options="<option value=''>Unassigned - choose driver</option>"+''.join(f"<option value='{d['id']}' {'selected' if mapping.get(member_key(member))==d['id'] else ''}>{esc(d['name'])}</option>" for d in drivers if not d['is_deleted'])
+            assignment+=f"<label>{esc(member)}<select name='member_{n}'>{options}</select></label>"
+        counts=Counter(r['result'] for r in rows)
+        totals=' · '.join(f'{esc(label)}: <strong>{count}</strong>' for label,count in sorted(counts.items()))
+        missing=[r for r in rows if r['result']=='Missing receipt']
+        requests=''
+        for driver in sorted({r['driver_id'] for r in missing},key=lambda x:names.get(x,'')):
+            items=''.join(f"<li>{r['date']} - {esc(r['description'])} - ${r['debit_cents']/100:,.2f}</li>" for r in missing if r['driver_id']==driver)
+            requests+=f"<h3>{esc(names.get(driver,'Unassigned'))}</h3><ul>{items}</ul>"
+        all_approved=query('SELECT f.id,f.driver_id,f.purchased_on,f.cents,f.merchant,f.receipt_id FROM fuel_transactions f JOIN fuel_receipts r ON r.id=f.receipt_id AND r.transaction_id=f.id WHERE f.receipt_id IS NOT NULL')
+        by_driver={}
+        for tx in all_approved:by_driver.setdefault(tx['driver_id'],[]).append(tx)
+        page_no=max(1,int(request.args.get('page','1'))) if request.args.get('page','1').isdigit() else 1
+        page_no=min(page_no,max(1,(len(rows)+49)//50))
+        visible=rows[(page_no-1)*50:page_no*50]
+        paging=f"<p>Entries {(page_no-1)*50+1} through {min(page_no*50,len(rows))} of {len(rows)}. Missing-receipt list includes all pages.</p>"
+        if page_no>1:paging+=f"<a href='?page={page_no-1}'>Previous entries</a> "
+        if page_no*50<len(rows):paging+=f"<a href='?page={page_no+1}'>Next entries</a>"
+        cards=''
+        for row in visible:
+            candidates=''
+            for tx in row['candidates']:
+                extra=('Different driver: '+str(tx.get('driver_name') or tx['driver_id'])) if tx.get('wrong_driver') else 'Already matched elsewhere' if not tx['available'] else 'Same date/amount/station' if tx['exact'] else 'Check date or amount/station'
+                candidates+=f"<option value='{esc(tx['id'])}' {'disabled' if not tx['available'] else ''}>{esc(tx['purchased_on'])} | ${tx['cents']/100:,.2f} | {esc(tx['merchant'])} | {extra}</option>"
+            # An explicit selector also permits a late or differently labeled receipt outside the suggestion window.
+            all_receipts=sorted(by_driver.get(row['driver_id'],[]),key=lambda tx:abs((datetime.fromisoformat(tx['purchased_on'])-datetime.fromisoformat(row['date'])).days))[:100]
+            offered={t['id'] for t in row['candidates']}
+            for tx in all_receipts:
+                if tx['id'] not in offered:candidates+=f"<option value='{esc(tx['id'])}'>{esc(tx['purchased_on'])} | ${tx['cents']/100:,.2f} | {esc(tx['merchant'])} | Manual review</option>"
+            links=' '.join(f"<a href='/fuel/receipts/{esc(tx['receipt_id'])}' target='_blank' rel='noopener'>View {esc(tx['purchased_on'])} receipt (${tx['cents']/100:,.2f})</a>" for tx in row['candidates'])
+            if row['receipt']:links+=f" <a href='/fuel/receipts/{esc(row['receipt']['receipt_id'])}'>View linked receipt</a>"
+            color='#b91c1c' if row['result']=='Missing receipt' else '#15803d' if row['result']=='Matched' else '#222'
+            amount=row['debit_cents'] or -row['credit_cents']
+            cards+=f"""<article class='card' id='entry-{row['id']}' data-reconcile-entry>
+              <h3>{row['date']} - ${amount/100:,.2f} - {esc(row['description'])}</h3>
+              <p>{esc(row['member'])} → {esc(names.get(row['driver_id'],'Unassigned driver'))} · Statement: {esc(row['status'])}</p>
+              <p style='color:{color};font-weight:bold;'>{esc(row['result'])}</p><p>{esc(row['note'])}</p><p>{links}</p>
+              <form method='post' action='/fuel/reconciliation/{batch}/entries/{row['id']}/review'>
+              <label>Approved receipt<select name='transaction_id'><option value=''>Choose a receipt to confirm</option>{candidates}</select></label>
+              <label>Review note / exclusion reason<input name='note' maxlength='1000'></label>
+              <label><input name='confirmed' value='yes' type='checkbox' style='width:auto;'> I checked the driver, date, station and amount against this receipt.</label>
+              <button name='action' value='matched'>Confirm Receipt Match</button>
+              <button name='action' value='ignored'>Exclude with Reason</button>
+              <button name='action' value='fuel'>Treat as Fuel</button><button name='action' value='reset'>Reset Review</button></form></article>"""
+        return page(f"""<div class='card'><h1>Statement Reconciliation</h1><p>{esc(record['original_name'])} · {len(rows)} transactions</p>
+          <p>{totals}</p><p>Matches use approved receipts and your driver assignments. A receipt can reconcile only one charge. Recheck flagged date/amount differences. Uploading this statement never adds another fuel purchase.</p>
+          <p>Different exports may overlap because this CSV has no transaction IDs. Review repeated charges before confirming them.</p>
+          <details open><summary>Assign Statement Members to Drivers</summary><form method='post' action='/fuel/reconciliation/{batch}/members'><div class='form-grid'>{assignment}</div><button>Save Driver Assignments</button></form></details>
+          <h2>Missing Fuel Receipts by Driver</h2>{requests or '<p>No confirmed missing fuel receipts yet. Resolve unassigned drivers and review items before treating the statement as complete.</p>'}
+          <a href='/fuel/reconciliation/{batch}/missing.csv'>Download Missing Receipt List</a> · <a href='/fuel/receipts'>Upload Fuel Receipts</a> · <a href='/fuel/reconciliation'>All Statements</a>
+          <h2>Review Entries</h2>{paging}<label>Show entries on this page<select id='reconciliation-filter'><option value=''>All entries</option>{''.join(f"<option value='{esc(label)}'>{esc(label)}</option>" for label in sorted(counts))}</select></label></div>
+          <div style='display:grid;gap:14px;'>{cards}</div>
+          <script>document.getElementById('reconciliation-filter').addEventListener('change',event=>{{document.querySelectorAll('[data-reconcile-entry]').forEach(row=>row.hidden=!!event.target.value&&!row.innerText.includes(event.target.value));}});</script>""")

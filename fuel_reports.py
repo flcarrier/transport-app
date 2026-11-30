@@ -251,7 +251,7 @@ def register_fuel(app, db, query, query_one, execute, normalize_sql, page, esc, 
         notice = ''
         if request.args.get('imported', '').isdigit() and request.args.get('skipped', '').isdigit():
             notice = f"<p role='status'>Imported {int(request.args['imported'])} purchases; skipped {int(request.args['skipped'])} duplicates.</p>"
-        return page(f"""<div class='card'><h1>Fuel Reports</h1>{notice}<p><a class='btn' href='/fuel/receipts'>Scan / Upload Fuel Receipt</a></p><p>Review and save receipt purchases, then run a fuel report. Earlier unreported purchases carry forward.</p><details><summary>Import previous WEX / Speedway history</summary>
+        return page(f"""<div class='card'><h1>Fuel Reports</h1>{notice}<p><a href='/fuel/reconciliation'>Upload Credit-card Statement / Reconcile Receipts</a></p><p><a class='btn' href='/fuel/receipts'>Scan / Upload Fuel Receipt</a></p><p>Review and save receipt purchases, then run a fuel report. Earlier unreported purchases carry forward.</p><details><summary>Import previous WEX / Speedway history</summary>
           <p>Export <strong>POSTED</strong> fuel transactions from WEX as CSV, including older dates to catch missed fuel and late-posted purchases.
           Reimporting the same purchases will not duplicate them.</p>
           <p>This import does not connect automatically to WEX. Refresh the export before preparing each driver report.</p>
