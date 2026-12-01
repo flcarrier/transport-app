@@ -988,9 +988,20 @@ document.querySelectorAll('form[data-billing-folder]').forEach(form => {
       const batch = await response.json();
       total = batch.invoices.length;
       const directory = await chosen.getDirectoryHandle(batch.folder_name, {create: true});
+      const failed=[];
+      let processed=0;
       for (const invoice of batch.invoices) {
-        status.textContent = `Saving invoice ${saved + 1} of ${total}...`;
-        const pdf = await fetch(invoice.url);
+        processed++;
+        try {
+        status.textContent = `Saving invoice ${processed} of ${total}...`;
+        let pdf;
+        for(let attempt=0;attempt<2;attempt++) {
+          try {
+            pdf=await fetch(invoice.url);
+            if(pdf.ok && (pdf.headers.get('content-type')||'').includes('application/pdf'))break;
+          } catch(error) {if(attempt===1)throw error;}
+        }
+
         if (!pdf.ok || !(pdf.headers.get('content-type') || '').includes('application/pdf')) {
           throw new Error(`Could not open ${invoice.filename}. Please try again.`);
         }
@@ -1016,6 +1027,14 @@ document.querySelectorAll('form[data-billing-folder]').forEach(form => {
           throw error;
         }
         saved++;
+        } catch(error) {
+          if(error.name==='AbortError'||error.name==='NotAllowedError'||error.name==='SecurityError')throw error;
+          failed.push(invoice.filename);
+        }
+      }
+      if(failed.length) {
+        status.textContent=`Saved ${saved} of ${total} invoice PDF(s) inside ${directory.name}. Could not save: ${failed.join(', ')}. Remaining invoices were still attempted. Existing files were kept; invoices have not been cleared.`;
+        return;
       }
       status.textContent = `Created ${directory.name} inside ${chosen.name} and saved ${saved} separate invoice PDF(s). Existing files were kept. Invoices have not been cleared.` + (persisted ? '' : ' This browser could not remember the location for future visits.');
     } catch (error) {
@@ -2908,10 +2927,15 @@ def add_invoice_packet_pages(writer, inv, include_no_docs_note=False):
                 with Image.open(BytesIO(data)) as image:
                     for frame in ImageSequence.Iterator(image):
                         frame = ImageOps.exif_transpose(frame).convert("RGB")
+                        # Bound the PDF copy to roughly 300 dpi; keep the original upload unchanged.
+                        frame.thumbnail((2550,3300), Image.Resampling.LANCZOS)
+                        jpeg_buffer=BytesIO()
+                        frame.save(jpeg_buffer,format='JPEG',quality=92)
+                        jpeg_buffer.seek(0)
                         iw, ih = frame.size
                         scale = min((letter[0] - 72) / iw, (letter[1] - 72) / ih)
                         dw, dh = iw * scale, ih * scale
-                        image_pdf.drawImage(ImageReader(frame), (letter[0] - dw) / 2,
+                        image_pdf.drawImage(ImageReader(jpeg_buffer), (letter[0] - dw) / 2,
                                             (letter[1] - dh) / 2, width=dw, height=dh)
                         image_pdf.showPage()
                 image_pdf.save()
