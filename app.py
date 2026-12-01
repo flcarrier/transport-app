@@ -1092,9 +1092,10 @@ def uninvoiced_loads_total():
 def closed_loads_awaiting_invoices(show_loads=False):
     """Include closed loads only until a linked invoice exists, even if archived."""
     pending = query("""
-        SELECT l.id, l.load_no, l.rate, c.name AS customer_name
+        SELECT l.id, l.load_no, l.rate, l.pickup_date, c.name AS customer_name, d.name AS driver_name
         FROM loads l
         LEFT JOIN customers c ON c.id = l.customer_id
+        LEFT JOIN drivers d ON d.id = l.driver_id
         WHERE COALESCE(l.is_deleted, 0) = 0 AND l.status = 'Closed'
           AND NOT EXISTS (SELECT 1 FROM invoices i WHERE i.load_id = l.id)
         ORDER BY l.id DESC
@@ -1106,15 +1107,17 @@ def closed_loads_awaiting_invoices(show_loads=False):
         rows = "".join(
             f"""<tr>
               <td>{html_attr(row['load_no'] or '')}</td>
+              <td>{html_attr(row['pickup_date'] or 'Not set')}</td>
+              <td>{html_attr(row['driver_name'] or 'Unassigned')}</td>
               <td>{html_attr(row['customer_name'] or '')}</td>
               <td>Closed</td><td>${Decimal(str(row['rate'] or 0)):,.2f}</td>
               <td><form method='post' action='/loads/{row['id']}/create-invoice' class='inline-form'>
                 <button>Create Invoice</button>
               </form></td>
             </tr>""" for row in pending
-        ) or "<tr><td colspan='5'>No closed loads awaiting invoices.</td></tr>"
+        ) or "<tr><td colspan='7'>No closed loads awaiting invoices.</td></tr>"
         details = f"""<div style='overflow-x:auto;'><table>
-          <thead><tr><th>Load #</th><th>Customer</th><th>Status</th><th>Amount</th><th>Invoice</th></tr></thead>
+          <thead><tr><th>Load #</th><th>Pickup Date</th><th>Driver</th><th>Customer</th><th>Status</th><th>Amount</th><th>Invoice</th></tr></thead>
           <tbody>{rows}</tbody></table></div>"""
     return f"""<div class='card' style='margin-bottom:16px;' id='closed-uninvoiced'>
       <h2>Closed loads awaiting invoices</h2>
