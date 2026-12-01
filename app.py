@@ -2925,12 +2925,17 @@ def add_invoice_packet_pages(writer, inv, include_no_docs_note=False):
                 image_buffer = BytesIO()
                 image_pdf = canvas.Canvas(image_buffer, pagesize=letter)
                 with Image.open(BytesIO(data)) as image:
-                    for frame in ImageSequence.Iterator(image):
-                        frame = ImageOps.exif_transpose(frame).convert("RGB")
+                    # iPhone MPO JPEGs contain an auxiliary HDR image, not another paperwork page.
+                    frames=[image] if image.format=='MPO' else ImageSequence.Iterator(image)
+                    for frame in frames:
+                        # Ask JPEG/MPO decoders for a reduced copy before allocating full pixels.
+                        frame.draft('RGB',(1600,1600))
+                        frame.thumbnail((3300,3300), Image.Resampling.LANCZOS)
+                        frame = ImageOps.exif_transpose(frame)
                         # Bound the PDF copy to roughly 300 dpi; keep the original upload unchanged.
                         frame.thumbnail((2550,3300), Image.Resampling.LANCZOS)
                         jpeg_buffer=BytesIO()
-                        frame.save(jpeg_buffer,format='JPEG',quality=92)
+                        frame.convert('RGB').save(jpeg_buffer,format='JPEG',quality=92)
                         jpeg_buffer.seek(0)
                         iw, ih = frame.size
                         scale = min((letter[0] - 72) / iw, (letter[1] - 72) / ih)
