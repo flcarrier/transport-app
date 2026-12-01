@@ -79,7 +79,22 @@ def register_auth(app, db, query, query_one, execute, normalize_sql, postgres):
             supplied=request.headers.get('X-CSRF-Token') or request.form.get('_csrf','')
             if not supplied or not hmac.compare_digest(supplied,session.get('csrf','')):return form_error('This page expired. Refresh the page and try again.',403)
             origin=request.headers.get('Origin')
-            if origin and urlsplit(origin).netloc!=request.host:return form_error('Please submit from this program.',403)
+            # Embedded browsers may send an opaque origin; their session CSRF token is still required above.
+            # Render can also forward an internal Host while retaining its public HTTPS origin.
+            if origin and origin!='null':
+                def origin_key(value):
+                    parsed=urlsplit(value)
+                    try:port=parsed.port or (443 if parsed.scheme=='https' else 80)
+                    except ValueError:return None
+                    return (parsed.scheme.lower(),(parsed.hostname or '').lower(),port)
+                allowed={origin_key(request.host_url)}
+                external=os.environ.get('RENDER_EXTERNAL_URL','')
+                hostname=os.environ.get('RENDER_EXTERNAL_HOSTNAME','')
+                if external:allowed.add(origin_key(external))
+                if hostname:allowed.add(origin_key('https://'+hostname))
+                if origin_key(origin) not in allowed:
+                    app.logger.warning('Rejected form origin host=%s request_host=%s',urlsplit(origin).hostname,request.host)
+                    return form_error('Please submit from this program.',403)
         if request.path.startswith('/users') and (not g.auth_user or g.auth_user['role']!='admin'):
             return form_error('Only the administrator can manage users.',403)
 
