@@ -1816,19 +1816,18 @@ def loads():
             {detail('Rate','$'+format(float(l['rate'] or 0),',.2f'))}
             {detail('Owner Operator Amount',('$'+format(float(l['owner_operator_amount']),',.2f')) if l['owner_operator_amount'] is not None else 'Not set')}
             {detail('Paid empty miles',l['empty_miles'])}{detail('Status',l['status'])}
-            <form method='post' action='/update-status/{l['id']}' class='inline-form'>
-              <select name='status' aria-label='Status for load {l['id']}'>
+              <select name='status' form='load-save-{l['id']}' aria-label='Status for load {l['id']}'>
                 {''.join(f"<option value='{status}' {'selected' if status==l['status'] else ''}>{status}</option>" for status in LOAD_STATUSES)}
-              </select><button>Update</button>
-            </form>
+              </select>
           </td>
           <td data-label='Paperwork / Actions'>
             <a href='/loads/{l['id']}/edit'>Edit</a>
             <form method='post' action='/loads/{l['id']}/delete' onsubmit="return confirm('Delete this load from the load board? Existing invoices and paperwork will be kept.');">
               <button type='submit' style='background:#ffdddd;'>Delete Load</button>
             </form>
-            <div class='upload-box'><form method='post' action='/loads/{l['id']}/upload' enctype='multipart/form-data'>
-              <input type='file' name='file' aria-label='Paperwork for load {l['id']}' required><button>Upload</button>
+            <div class='upload-box'><form id='load-save-{l['id']}' method='post' action='/loads/{l['id']}/save-board' enctype='multipart/form-data'>
+              <input type='file' name='file' aria-label='Paperwork for load {l['id']}'><button>Update / Upload</button>
+              <small>Save status and any selected paperwork together.</small>
             </form>{file_html}</div>
           </td>
         </tr>
@@ -2141,6 +2140,45 @@ def edit_load(load_id):
       </form>
     </div>
     """)
+
+
+@app.route('/loads/<int:load_id>/save-board', methods=['POST'])
+def save_load_board(load_id):
+    status=request.form.get('status','')
+    if status not in LOAD_STATUSES:
+        return page("<p role='alert'>Choose a valid load status. Nothing was saved.</p><a href='/loads'>Back to Loads</a>"),400
+    attachment=None
+    source=request.files.get('file')
+    if source and source.filename:
+        if not allowed_file(source.filename):
+            return page("<p role='alert'>This paperwork file type is not supported. Nothing was saved.</p><a href='/loads'>Back to Loads</a>"),400
+        data=source.read(12*1024*1024+1)
+        if not data or len(data)>12*1024*1024:
+            return page("<p role='alert'>Choose a non-empty paperwork file under 12 MB. Nothing was saved.</p><a href='/loads'>Back to Loads</a>"),400
+        attachment=(source.filename,data)
+    with closing(db()) as conn:
+        cur=conn.cursor()
+        try:
+            if not USE_POSTGRES:cur.execute('BEGIN IMMEDIATE')
+            cur.execute(normalize_sql('SELECT delivery_date FROM loads WHERE id=? AND COALESCE(is_deleted,0)=0'+(' FOR UPDATE' if USE_POSTGRES else '')),(load_id,))
+            load=cur.fetchone()
+            if not load:return 'Load not found',404
+            delivery=load['delivery_date']
+            if status=='Delivered' and not delivery:delivery=datetime.now().strftime('%Y-%m-%d')
+            cur.execute(normalize_sql('UPDATE loads SET status=?,delivery_date=? WHERE id=?'),(status,delivery,load_id))
+            if attachment:
+                name,data=attachment
+                stored_name=f"{load_id}_{uuid.uuid4().hex}_{secure_filename(name)}"
+                now=datetime.now().isoformat()
+                cur.execute(normalize_sql('INSERT INTO billing_attachments (stored_name,original_name,load_id,uploaded_at,data_base64) VALUES (?,?,?,?,?)'),
+                    (stored_name,name,load_id,now,base64.b64encode(data).decode('ascii')))
+                cur.execute(normalize_sql('INSERT INTO load_files (load_id,original_name,stored_name,uploaded_at) VALUES (?,?,?,?)'),(load_id,name,stored_name,now))
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            app.logger.exception('Load status and paperwork save failed')
+            return page("<p role='alert'>The status and paperwork could not be saved. Nothing was changed. Please try again.</p><a href='/loads'>Back to Loads</a>"),409
+    return redirect('/loads')
 
 
 @app.route("/loads/<int:load_id>/upload", methods=["POST"])
