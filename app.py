@@ -3488,6 +3488,8 @@ execute("""CREATE TABLE IF NOT EXISTS billing_attachments (
 execute("""CREATE UNIQUE INDEX IF NOT EXISTS unique_active_internal_load_number
            ON loads(lower(trim(load_no)))
            WHERE COALESCE(is_deleted,0)=0 AND trim(COALESCE(load_no,''))!='' """)
+from auth_accounts import register_auth
+register_auth(app, db, query, query_one, execute, normalize_sql, USE_POSTGRES)
 register_confirmation(app, query)
 from fuel_reports import register_fuel
 fuel_driver_fields, fuel_report_section = register_fuel(
