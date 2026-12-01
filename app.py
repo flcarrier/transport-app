@@ -1602,31 +1602,38 @@ def validate_load_number(value, exclude_id=0):
 
 def execute_load_write(sql, params, confirmation=None):
     try:
-        if confirmation is None:
-            execute(sql,params)
-        else:
-            # Create the load and its original confirmation in one transaction.
-            original_name, data = confirmation
-            with closing(db()) as conn:
-                cur=conn.cursor()
-                try:
-                    cur.execute(normalize_sql(sql),params)
+        with closing(db()) as conn:
+            cur=conn.cursor()
+            try:
+                if USE_POSTGRES:
+                    cur.execute('SELECT pg_advisory_xact_lock(73012601)')
+                else:
+                    cur.execute('BEGIN IMMEDIATE')
+                if len(params)>1:
+                    broker=str(params[1] or '').strip()
+                    exclude=params[-1] if sql.lstrip().upper().startswith('UPDATE') else 0
+                    if broker:
+                        cur.execute(normalize_sql('SELECT id FROM loads WHERE lower(trim(broker_load_no))=lower(?) AND id!=?'),(broker,exclude))
+                        if cur.fetchone():
+                            raise ValueError(f'Broker load number {broker} already exists, including deleted load history. Enter a different number.')
+                cur.execute(normalize_sql(sql),params)
+                if confirmation is not None:
+                    original_name,data=confirmation
                     cur.execute(normalize_sql('SELECT id FROM loads WHERE load_no=?'),(params[0],))
-                    row=cur.fetchone()
-                    load_id=row['id']
+                    load_id=cur.fetchone()['id']
                     stored_name=f"{load_id}_{uuid.uuid4().hex}_{secure_filename(original_name)}"
                     now=datetime.now().isoformat()
                     cur.execute(normalize_sql("INSERT INTO billing_attachments (stored_name,original_name,load_id,uploaded_at,data_base64) VALUES (?,?,?,?,?)"),
                         (stored_name,original_name,load_id,now,base64.b64encode(data).decode('ascii')))
                     cur.execute(normalize_sql("INSERT INTO load_files (load_id,original_name,stored_name,uploaded_at) VALUES (?,?,?,?)"),
                         (load_id,original_name,stored_name,now))
-                    conn.commit()
-                except Exception:
-                    conn.rollback()
-                    raise
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
     except Exception as exc:
         if isinstance(exc,sqlite3.IntegrityError) or getattr(exc,'pgcode',None)=='23505' or getattr(exc,'sqlstate',None)=='23505':
-            raise ValueError('That internal load number was just used by another load. Refresh and choose a different number.') from exc
+            raise ValueError('That load number was just used by another load. Refresh and choose a different number.') from exc
         raise
 
 
@@ -1686,7 +1693,7 @@ def loads():
                 """,
                 (
                     load_number,
-                    request.form.get("broker_load_no"),
+                    str(request.form.get("broker_load_no") or "").strip(),
                     request.form.get("trailer_id") or None,
                     request.form.get("optional_stop_1"),
                     request.form.get("optional_stop_1_zip"),
@@ -1784,7 +1791,7 @@ def loads():
             invoice_cell = f"<form method='post' action='/loads/{l['id']}/create-invoice' class='inline-form'><button>Create Invoice</button></form>"
 
         tr += f"""
-        <tr data-load-row class='{invoiced_class}'>
+        <tr data-load-row data-status='{html_attr(l['status'] or '')}' class='{invoiced_class}'>
           <td data-label='Load / References'>
             {detail('Load #',l['load_no'])}{detail('Broker Load #',l['broker_load_no'])}
             {detail('PU #',l['pickup_number'])}{detail('Customer',l['customer_name'])}{invoice_cell}
@@ -1900,6 +1907,8 @@ def loads():
         <h2>Load Board</h2>
         <p class='muted'>Use the filter boxes under each heading to search the load board.</p>
         <label>Search all load information<input id='load-board-search' placeholder='Load #, PU #, customer, driver, address...'></label>
+        <label>Filter by status<select id='load-board-status'><option value=''>All statuses</option>{''.join(f"<option value='{html_attr(status)}'>{html_attr(status)}</option>" for status in LOAD_STATUSES)}</select></label>
+        <p id='load-board-results' role='status'></p>
         <table id='load_board_table'>
           <thead><tr><th>Load / References</th><th>Pickup</th><th>Delivery</th><th>Stops / Equipment</th><th>Amounts / Status</th><th>Paperwork / Actions</th></tr>
           <tr>{''.join(f"<th><input class='load-filter' data-col='{n}' placeholder='Search' aria-label='Search {name}'></th>" for n,name in enumerate(['load references','pickup','delivery','stops and equipment','amounts and status','paperwork']))}</tr></thead>
@@ -1969,7 +1978,22 @@ def loads():
         }});
       }}
 
+      const boardSearch=document.getElementById('load-board-search');
+      const boardStatus=document.getElementById('load-board-status');
+      const boardColumns=Array.from(document.querySelectorAll('.load-filter'));
+      const boardStorageKey='transport-load-board-filters-v1';
+      try {{
+        const saved=JSON.parse(localStorage.getItem(boardStorageKey)||'null');
+        if(saved) {{
+          boardSearch.value=typeof saved.search==='string'?saved.search:'';
+          if(Array.from(boardStatus.options).some(o=>o.value===saved.status))boardStatus.value=saved.status;
+          boardColumns.forEach((input,n)=>input.value=typeof saved.columns?.[n]==='string'?saved.columns[n]:'');
+        }}
+      }} catch(error) {{}}
       function filterLoadBoard() {{
+        try {{localStorage.setItem(boardStorageKey,JSON.stringify({{search:boardSearch.value,status:boardStatus.value,columns:boardColumns.map(input=>input.value)}}));}} catch(error) {{}}
+        let shown=0;
+
         const filters = Array.from(document.querySelectorAll('.load-filter')).map(input => {{
           return {{ col: parseInt(input.dataset.col, 10), value: input.value.trim().toLowerCase() }};
         }}).filter(f => f.value.length > 0);
@@ -1977,15 +2001,18 @@ def loads():
         document.querySelectorAll('#load_board_table tbody tr[data-load-row]').forEach(row => {{
           const cells = row.querySelectorAll('td');
           const search=document.getElementById('load-board-search').value.trim().toLowerCase();
-          const show = row.innerText.toLowerCase().includes(search) && filters.every(f => (cells[f.col]?.innerText || '').toLowerCase().includes(f.value));
+          const show = (!boardStatus.value || row.dataset.status===boardStatus.value) && row.innerText.toLowerCase().includes(search) && filters.every(f => (cells[f.col]?.innerText || '').toLowerCase().includes(f.value));
           row.style.display = show ? '' : 'none';
+          if(show)shown++;
         }});
+      document.getElementById('load-board-results').textContent=shown+' load(s) shown';
       }}
-
-      document.getElementById('load-board-search').addEventListener('input',filterLoadBoard);
+      boardStatus.addEventListener('change',filterLoadBoard);
+      boardSearch.addEventListener('input',filterLoadBoard);
       document.querySelectorAll('.load-filter').forEach(input => {{
         input.addEventListener('input', filterLoadBoard);
       }});
+      filterLoadBoard();
     </script>
     """)
 
@@ -2014,7 +2041,7 @@ def edit_load(load_id):
                 """,
                 (
                     load_number,
-                    request.form.get("broker_load_no"),
+                    str(request.form.get("broker_load_no") or "").strip(),
                     request.form.get("load_trailer_no"),
                     request.form.get("optional_stop_1"),
                     request.form.get("optional_stop_1_zip"),
