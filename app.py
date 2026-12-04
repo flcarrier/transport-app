@@ -1622,6 +1622,36 @@ def validate_load_number(value, exclude_id=0):
     return number
 
 
+def refresh_linked_invoice_details(cur, load_id=None, sync_number=False):
+    """Refresh the load-derived invoice fields, preserving invoice dates, terms and paperwork."""
+    condition=' AND l.id=?' if load_id is not None else ''
+    number_assignment="invoice_no=latest.internal_no," if sync_number else ''
+    cur.execute(normalize_sql("""
+        WITH latest AS (
+          SELECT l.id, l.load_no AS internal_no,
+                 COALESCE(NULLIF(l.broker_load_no,''),l.load_no,'') AS reference_no,
+                 l.pickup_date,l.customer_id,COALESCE(c.name,'') AS customer_name,
+                 COALESCE(c.address,'') AS customer_address,COALESCE(l.rate,0) AS rate,
+                 trim(COALESCE(l.pickup_location_name,'') || ' ' || COALESCE(l.pickup_address,'') || ' ' || COALESCE(l.origin,'')) AS origin_text,
+                 trim(COALESCE(l.delivery_location_name,'') || ' ' || COALESCE(l.delivery_address,'') || ' ' || COALESCE(l.destination,'')) AS destination_text,
+                 trim(COALESCE(t.unit_no,'') || CASE WHEN COALESCE(NULLIF(tr.trailer_no,''),NULLIF(l.load_trailer_no,'')) IS NOT NULL
+                   THEN ' / Trailer ' || COALESCE(NULLIF(tr.trailer_no,''),NULLIF(l.load_trailer_no,'')) ELSE '' END,' /') AS equipment
+          FROM loads l LEFT JOIN customers c ON c.id=l.customer_id
+          LEFT JOIN trucks t ON t.id=l.truck_id LEFT JOIN trailers tr ON tr.id=l.trailer_id
+          WHERE COALESCE(l.is_deleted,0)=0"""+condition+"""
+        )
+        UPDATE invoices SET
+          """+number_assignment+"""
+          customer_id=COALESCE(latest.customer_id,invoices.customer_id),
+          bill_to_name=CASE WHEN latest.customer_id IS NULL THEN invoices.bill_to_name ELSE latest.customer_name END,
+          bill_to_address=CASE WHEN latest.customer_id IS NULL THEN invoices.bill_to_address ELSE latest.customer_address END,
+          line_date=COALESCE(latest.pickup_date,invoices.line_date),truck_no=latest.equipment,load_no=latest.reference_no,
+          origin_text=latest.origin_text,destination_text=latest.destination_text,
+          quantity=1,rate=latest.rate,amount=latest.rate,total=latest.rate
+        FROM latest WHERE invoices.load_id=latest.id
+    """),(load_id,) if load_id is not None else ())
+
+
 def execute_load_write(sql, params, confirmation=None):
     try:
         with closing(db()) as conn:
@@ -1638,7 +1668,17 @@ def execute_load_write(sql, params, confirmation=None):
                         cur.execute(normalize_sql('SELECT id FROM loads WHERE lower(trim(broker_load_no))=lower(?) AND id!=?'),(broker,exclude))
                         if cur.fetchone():
                             raise ValueError(f'Broker load number {broker} already exists, including deleted load history. Enter a different number.')
+                renumber=False
+                if sql.lstrip().upper().startswith('UPDATE') and len(params)>1:
+                    cur.execute(normalize_sql('SELECT load_no FROM loads WHERE id=?'),(params[-1],))
+                    old=cur.fetchone()
+                    renumber=bool(old and old['load_no']!=params[0])
+                    if renumber:
+                        cur.execute(normalize_sql('SELECT id FROM invoices WHERE invoice_no=? AND COALESCE(load_id,-1)!=?'),(params[0],params[-1]))
+                        if cur.fetchone():raise ValueError('An invoice already uses that internal load number. Choose a different load number.')
                 cur.execute(normalize_sql(sql),params)
+                if sql.lstrip().upper().startswith('UPDATE') and len(params)>1:
+                    refresh_linked_invoice_details(cur,params[-1],sync_number=renumber)
                 if confirmation is not None:
                     original_name,data=confirmation
                     cur.execute(normalize_sql('SELECT id FROM loads WHERE load_no=?'),(params[0],))
@@ -3493,6 +3533,26 @@ execute("""CREATE UNIQUE INDEX IF NOT EXISTS unique_active_internal_load_number
            WHERE COALESCE(is_deleted,0)=0 AND trim(COALESCE(load_no,''))!='' """)
 from auth_accounts import register_auth
 register_auth(app, db, query, query_one, execute, normalize_sql, USE_POSTGRES)
+@app.before_request
+def refresh_invoice_load_snapshots():
+    # Authentication runs first. Existing linked invoices are repaired when reopened,
+    # including edits saved before load-to-invoice synchronization was introduced.
+    if request.method not in ('GET','POST'):return
+    if request.path not in ('/invoices','/invoice-archive','/invoices/billing-batch','/invoice-archive/batch-pdf','/invoice-archive/save-selected') and not re.fullmatch(r'/invoices/\d+/(pdf|print)',request.path):return
+    with closing(db()) as conn:
+        try:
+            cur=conn.cursor()
+            match=re.fullmatch(r'/invoices/(\d+)/(pdf|print)',request.path)
+            if match:
+                cur.execute(normalize_sql('SELECT load_id FROM invoices WHERE id=?'),(int(match[1]),))
+                linked=cur.fetchone()
+                if not linked or not linked['load_id']:return
+                refresh_linked_invoice_details(cur,linked['load_id'])
+            else:refresh_linked_invoice_details(cur)
+            conn.commit()
+        except Exception:
+            conn.rollback();raise
+
 register_confirmation(app, query)
 from fuel_reports import register_fuel
 fuel_driver_fields, fuel_report_section = register_fuel(
