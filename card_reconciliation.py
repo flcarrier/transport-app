@@ -55,27 +55,32 @@ def snapshot(tx,driver):
     return hashlib.sha256(json.dumps([str(tx['id']),str(tx['driver_id']),tx['purchased_on'],tx['cents'],str(tx['gallons']),tx['merchant'],driver],default=str).encode()).hexdigest()
 
 
+def is_posted(entry):
+    return str(entry['status'] or '').strip().casefold() in ('cleared','posted','settled')
+
+
 def reconcile(entries,receipts,mapping,reviews):
     receipts={r['id']:dict(r) for r in receipts}
-    used={r['transaction_id']:r['entry_id'] for r in reviews if r['decision']=='matched' and r['transaction_id']}
+    excluded_ids={r['id'] for r in entries if not is_posted(r)}
+    used={r['transaction_id']:r['entry_id'] for r in reviews if r['decision']=='matched' and r['transaction_id'] and r['entry_id'] not in excluded_ids}
     reviewed={r['entry_id']:r for r in reviews}
     by_driver={};by_exact={}
     for tx in receipts.values():
         by_driver.setdefault(tx['driver_id'],[]).append(tx)
         by_exact.setdefault((tx['purchased_on'],tx['cents'],station_family(tx['merchant'])),[]).append(tx)
-    charge_counts=Counter((mapping.get(member_key(r['member'])),r['date'],r['debit_cents']) for r in entries)
+    charge_counts=Counter((mapping.get(member_key(r['member'])),r['date'],r['debit_cents']) for r in entries if is_posted(r) and r['debit_cents'] and reviewed.get(r['id'],{}).get('decision')!='ignored')
     output=[]
     for entry in entries:
         row=dict(entry);driver=mapping.get(member_key(row['member']));row['driver_id']=driver
         review=reviewed.get(row['id']);row['candidates']=[];row['receipt']=None
-        if review and review['decision']=='ignored':row['result']='Excluded';row['note']=review['note']
+        if not is_posted(row):row['result']='Pending / unposted - excluded';row['note']='Excluded from reconciliation and missing-receipt reports until a statement marks this charge cleared, posted or settled.'
+        elif review and review['decision']=='ignored':row['result']='Excluded';row['note']=review['note']
         elif row['credit_cents']:row['result']='Credit / payment';row['note']='Not a fuel purchase. Review refunds/payments separately.'
         elif review and review['decision']=='matched':
             tx=receipts.get(review['transaction_id']);row['receipt']=tx
             row['result']='Matched' if tx and review['fingerprint']==snapshot(tx,driver) else 'Recheck match'
             row['note']=review['note'] if row['result']=='Matched' else 'The receipt or driver assignment changed. Review this match again.'
         elif not driver:row['result']='Assign driver';row['note']='Assign this statement member to a driver first.'
-        elif row['status'].lower() not in ('cleared','posted','settled'):row['result']='Pending / review';row['note']='This charge is not marked cleared/posted.'
         else:
             candidates=[]
             for tx in by_driver.get(driver,[]):
@@ -120,7 +125,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
         receipts=[dict(r) for r in query('''SELECT f.*,d.name AS driver_name FROM fuel_transactions f LEFT JOIN drivers d ON d.id=f.driver_id
             JOIN fuel_receipts r ON r.id=f.receipt_id AND r.transaction_id=f.id AND r.is_discarded=0 WHERE f.receipt_id IS NOT NULL''')]
         mapping={r['member_key']:r['driver_id'] for r in query('SELECT * FROM card_statement_members')}
-        reviews=[dict(r) for r in query('SELECT * FROM card_statement_reviews')]
+        reviews=[dict(r) for r in query("SELECT r.* FROM card_statement_reviews r JOIN card_statement_entries e ON e.id=r.entry_id WHERE lower(trim(e.status)) IN ('cleared','posted','settled')")]
         return reconcile(entries,receipts,mapping,reviews)
     @app.get('/fuel/reconciliation')
     def statement_home():
@@ -184,6 +189,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
                     if not postgres:conn.execute('BEGIN IMMEDIATE')
                     # Lock a charge while changing its reconciliation, and a receipt before using it.
                     current=run(conn,'SELECT * FROM card_statement_entries WHERE id=?'+(' FOR UPDATE' if postgres else ''),(entry,)).fetchone()
+                    if not is_posted(current) and action!='reset':raise ValueError('Pending or unposted charges are excluded. Upload a statement showing the charge cleared, posted or settled before reconciling it.')
                     if action=='fuel':
                         run(conn,'UPDATE card_statement_entries SET is_fuel=1 WHERE id=?',(entry,))
                     elif action=='reset':run(conn,'DELETE FROM card_statement_reviews WHERE entry_id=?',(entry,))
@@ -201,8 +207,13 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
                             if not tx or tx['driver_id']!=mapping['driver_id']:raise ValueError('Choose an approved receipt for the assigned driver.')
                             if not run(conn,'SELECT id FROM fuel_receipts WHERE id=? AND transaction_id=? AND is_discarded=0',(tx['receipt_id'],tx['id'])).fetchone():raise ValueError('This receipt is not approved.')
                             if (tx['cents']!=charge['debit_cents'] or tx['purchased_on']!=charge['purchased_on']) and not note:raise ValueError('Explain the date or amount difference before confirming this match.')
-                            occupied=run(conn,'SELECT entry_id FROM card_statement_reviews WHERE transaction_id=? AND entry_id!=?',(txid,entry)).fetchone()
-                            if occupied:raise ValueError('That receipt is already reconciled to another charge. Review the other match or exclude an overlapping statement entry.')
+                            occupied=run(conn,'''SELECT r.entry_id,e.status FROM card_statement_reviews r JOIN card_statement_entries e ON e.id=r.entry_id
+                                WHERE r.transaction_id=? AND r.entry_id!=?''',(txid,entry)).fetchone()
+                            if occupied and is_posted(occupied):raise ValueError('That receipt is already reconciled to another charge. Review the other match or exclude an overlapping statement entry.')
+                            if occupied:
+                                run(conn,'UPDATE card_statement_reviews SET transaction_id=NULL,fingerprint=NULL WHERE entry_id=?',(occupied['entry_id'],))
+                                run(conn,'INSERT INTO card_statement_events(id,batch_id,entry_id,action,details_json,created_at) VALUES (?,?,?,?,?,?)',
+                                    (uuid.uuid4().hex,batch,occupied['entry_id'],'released pending charge receipt',json.dumps(dict(receipt=txid,reason='Pending/unposted charge excluded')),datetime.now().isoformat()))
                             fingerprint=snapshot(tx,mapping['driver_id'])
                         run(conn,'''INSERT INTO card_statement_reviews(entry_id,decision,transaction_id,fingerprint,note,reviewed_at) VALUES (?,?,?,?,?,?)
                             ON CONFLICT(entry_id) DO UPDATE SET decision=excluded.decision,transaction_id=excluded.transaction_id,fingerprint=excluded.fingerprint,note=excluded.note,reviewed_at=excluded.reviewed_at''',
@@ -230,6 +241,8 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
         if not record:return fail('Statement not found.',404)
         rows=rows_for(batch);drivers=query('SELECT id,name,is_deleted FROM drivers ORDER BY name');names={d['id']:d['name'] for d in drivers}
         mapping={r['member_key']:r['driver_id'] for r in query('SELECT * FROM card_statement_members')}
+        excluded=[r for r in rows if not is_posted(r)]
+        rows=[r for r in rows if is_posted(r)]
         members=sorted({r['member'] for r in rows});assignment=''
         for n,member in enumerate(members):
             options="<option value=''>Unassigned - choose driver</option>"+''.join(f"<option value='{d['id']}' {'selected' if mapping.get(member_key(member))==d['id'] else ''}>{esc(d['name'])}</option>" for d in drivers if not d['is_deleted'])
@@ -247,9 +260,10 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
         page_no=max(1,int(request.args.get('page','1'))) if request.args.get('page','1').isdigit() else 1
         page_no=min(page_no,max(1,(len(rows)+49)//50))
         visible=rows[(page_no-1)*50:page_no*50]
-        paging=f"<p>Entries {(page_no-1)*50+1} through {min(page_no*50,len(rows))} of {len(rows)}. Missing-receipt list includes all pages.</p>"
+        paging=f"<p>Entries {(page_no-1)*50+1} through {min(page_no*50,len(rows))} of {len(rows)}. Missing-receipt list includes all pages.</p>" if rows else '<p>No cleared, posted or settled charges to reconcile.</p>'
         if page_no>1:paging+=f"<a href='?page={page_no-1}'>Previous entries</a> "
         if page_no*50<len(rows):paging+=f"<a href='?page={page_no+1}'>Next entries</a>"
+        excluded_html=''.join(f"<li>{esc(r['date'])} - {esc(r['member'])} - ${r['debit_cents']/100:,.2f} - {esc(r['description'])} ({esc(r['status'])})</li>" for r in excluded)
         cards=''
         for row in visible:
             candidates=''
@@ -276,7 +290,9 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
               <button name='action' value='matched'>Confirm Receipt Match</button>
               <button name='action' value='ignored'>Exclude with Reason</button>
               <button name='action' value='fuel'>Treat as Fuel</button><button name='action' value='reset'>Reset Review</button></form></article>"""
-        return page(f"""<div class='card'><h1>Statement Reconciliation</h1><p>{esc(record['original_name'])} · {len(rows)} transactions</p>
+        return page(f"""<div class='card'><h1>Statement Reconciliation</h1><p>{esc(record['original_name'])} · {len(rows)} cleared / posted / settled transactions</p>
+          <p>Pending and other unposted statement charges are excluded from matching, duplicate checks and missing-receipt reports.</p>
+          <details><summary>Excluded pending / unposted charges ({len(excluded)})</summary><ul>{excluded_html or '<li>None.</li>'}</ul></details>
           <p>{totals}</p><p>Matches use approved receipts and your driver assignments. A receipt can reconcile only one charge. Recheck flagged date/amount differences. Uploading this statement never adds another fuel purchase.</p>
           <p>Different exports may overlap because this CSV has no transaction IDs. Review repeated charges before confirming them.</p>
           <details open><summary>Assign Statement Members to Drivers</summary><form method='post' action='/fuel/reconciliation/{batch}/members'><div class='form-grid'>{assignment}</div><button>Save Driver Assignments</button></form></details>
