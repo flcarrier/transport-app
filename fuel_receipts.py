@@ -36,7 +36,7 @@ def receipt_upload_controls():
           <h2>Scan With Live Camera</h2>
           <label for='receipt-scan-mode'>Receipt finish</label>
           <select id='receipt-scan-mode'><option value='scan'>Document scan (black and white)</option><option value='color'>Original color photo</option></select>
-          <p class='muted'>Scan mode brightens the paper and increases text contrast. Fit the receipt in the frame; check faint print before uploading.</p>
+          <p class='muted'>Place the receipt flat on a darker surface with all edges visible. After uploading, adjust the suggested crop to remove the surroundings. Scan mode improves text contrast; check faint print before saving.</p>
           <button type='button' id='receipt-open-camera'>Open Live Camera</button>
           <video id='receipt-live-video' autoplay muted playsinline hidden style='width:100%;max-height:65vh;background:#111;'></video>
           <button type='button' id='receipt-take-photo' hidden>Capture Receipt</button>
@@ -62,7 +62,7 @@ def receipt_upload_controls():
           <h2>Choose PDFs / Files</h2>
           <label for='receipt-files'>Select saved scans from Files</label>
           <input id='receipt-files' type='file' name='file' multiple required>
-          <p class='muted'>Choose PDF, JPG, PNG or HEIC files. PDFs must have one receipt per page.</p>
+          <p class='muted'>Choose PDF, JPG, PNG or HEIC files. Photos or PDF pages can contain multiple receipts. Review and adjust the suggested receipt areas before saving.</p>
           <button>Upload Selected Files</button>
         </form>
         <p role='status' id='receipt-upload-status' aria-live='polite'></p>
@@ -281,7 +281,7 @@ def split_receipt_pdf(data):
     if reader.is_encrypted:
         raise ValueError('Upload an unlocked PDF without a password.')
     if not 1 <= len(reader.pages) <= 20:
-        raise ValueError('Upload a PDF with 1 to 20 pages, one receipt per page.')
+        raise ValueError('Upload a PDF with 1 to 20 pages.')
     parts = []
     size = 0
     for source in reader.pages:
@@ -363,12 +363,12 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
             return fail('Receipt PDF not found.',404)
         rows = batch_rows(batch_id)
         saved = sum(bool(r['transaction_id']) for r in rows)
-        items = ''.join(f"<tr><td>{r['page_no']}</td><td><a href='/fuel/receipts/{r['id']}'>{esc(r['original_name'])}</a></td><td>{'Deleted' if r['is_discarded'] else ('Saved' if r['transaction_id'] else 'Review needed')}</td></tr>" for r in rows)
+        items = ''.join(f"<tr><td>{r['page_no']}</td><td><a href='/fuel/receipts/{r['id']}'>{esc(r['original_name'])}</a></td><td>{'Deleted' if r['is_discarded'] else ('Saved' if r['transaction_id'] else 'Review needed')}</td><td>"+(f"<a href='/fuel/receipts/{r['id']}/split'>Separate Receipts</a>" if not r['transaction_id'] and not r['is_discarded'] else '')+'</td></tr>' for r in rows)
         pending = next((r for r in rows if not r['transaction_id'] and not r['is_discarded']),None)
         start = f"<p><a href='/fuel/receipts/{pending['id']}'>Review Next Receipt</a></p>" if pending else ''
         return page(f"""<div class='card'><h1>Uploaded Receipts</h1><p>{esc(batch['original_name'])}</p>
           <p>{len(rows)} separate receipt(s) · {saved} saved to fuel.</p>
-          <p>Each photo or PDF page is a separate receipt. Review each driver's assignment, date, gallons and fuel amount before saving. Uploading alone does not add fuel charges.</p>
+          <p>Open each photo or PDF page to check for multiple receipts. Use Separate Receipts to adjust the suggested areas. Review each driver's assignment, date, gallons and fuel amount before saving. Uploading alone does not add fuel charges.</p>
           {start}<div style='overflow:auto;'><table><tr><th>#</th><th>Receipt</th><th>Status</th><th>Actions</th></tr>{items}</table></div>
           <p><a href='/fuel/receipts'>Upload More Receipts</a></p></div>""")
 
@@ -543,7 +543,7 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
 
     @app.route('/fuel/receipts/<receipt_id>/extract',methods=['POST'])
     def extract_receipt(receipt_id):
-        receipt=query_one('SELECT transaction_id FROM fuel_receipts WHERE id=?',(receipt_id,))
+        receipt=query_one('SELECT transaction_id,suggestions_json FROM fuel_receipts WHERE id=?',(receipt_id,))
         if not receipt:
             return jsonify(error='Receipt not found'),404
         if receipt['transaction_id']:
@@ -557,8 +557,8 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
         suggestions['driver_id']=str(match['id']) if match else ''
         suggestions['match_note']=('Card match suggests '+match['name']+'. Please confirm.' if match else
                                    'No unique card match. Choose the driver manually.')
-        execute('UPDATE fuel_receipts SET suggestions_json=? WHERE id=? AND transaction_id IS NULL',
-                (json.dumps(suggestions),receipt_id))
+        execute('UPDATE fuel_receipts SET suggestions_json=? WHERE id=? AND transaction_id IS NULL AND is_discarded=0 AND suggestions_json=?',
+                (json.dumps({**{k:v for k,v in json.loads(receipt['suggestions_json']).items() if k.startswith('_split_')},**suggestions}),receipt_id,receipt['suggestions_json']))
         return jsonify(suggestions)
 
     def review(receipt, values=None, message='', duplicate=False):
@@ -576,13 +576,15 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
         images=json.loads(receipt['images_json'])
         urls=[f"/fuel/receipts/{receipt['id']}/image/{n}" for n in range(len(images))]
         preview=''.join(f"<a href='{url}' target='_blank' rel='noopener'><img src='{url}' alt='Receipt page {n+1}' style='max-width:100%;max-height:700px;object-fit:contain;'></a>" for n,url in enumerate(urls))
+        source_link=(f"<p><a href='/fuel/receipts/{esc(fields['_split_source'])}/original'>Download original full scan</a></p>" if fields.get('_split_source') else '')
         notice=f"<p role='alert' style='color:#a11;font-weight:bold;'>Receipt not saved. {esc(message)}</p>" if message else ''
         if saved:
             return page(f"""<div class='card'><h1>Saved Fuel Receipt</h1><p role='status' style='color:#176b32;font-weight:bold;'>Fuel receipt saved successfully.</p>{batch_links(receipt['id'])}<p>This receipt is already saved. Uploading it again will not create another charge.</p>
               <p>Driver: <strong>{esc(saved['driver_name'])}</strong> · Date: {saved['purchased_on']} · Gallons: {esc(saved['gallons'])} · Total: ${saved['cents']/100:,.2f}</p><p><a href='/fuel/receipts/{receipt['id']}/edit'>Edit Receipt</a> · <a href='/fuel/receipts/{receipt['id']}/delete'>Delete Receipt</a></p>
-              <p><a href='/fuel/receipts'>More receipts</a> · <a href='/fuel'>Fuel Reports</a> · <a href='/fuel/receipts/{receipt['id']}/original'>Download original receipt</a></p>{preview}</div>""")
+              <p><a href='/fuel/receipts'>More receipts</a> · <a href='/fuel'>Fuel Reports</a> · <a href='/fuel/receipts/{receipt['id']}/original'>Download original receipt</a></p>{source_link}{preview}</div>""")
         duplicate_check=("<label><input type='checkbox' name='allow_duplicate' value='yes' style='width:auto;' required> I checked the possible duplicate and this is a different purchase.</label>" if duplicate else '')
         return page(f"""<div class='card'><h1>Review Fuel Receipt</h1>{batch_links(receipt['id'])}{notice}
+          <p><a href='/fuel/receipts/{receipt['id']}/split'>Crop / Separate Receipts</a></p>{source_link}
           <p id='ocr-status' role='status'>Nothing has been added to fuel yet. Read the receipt or use automatic reading, then confirm the details.</p>
           <p><button type='button' id='read-receipt'>Read Receipt Automatically</button>
           <button type='button' id='stop-reading'>Enter Details Manually</button></p>
@@ -669,7 +671,7 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
               finally {{clearTimeout(timeout);if(worker)await worker.terminate().catch(()=>{{}});worker=null;busy=false;read.disabled=false;save.disabled=false;}}
             }}
             read.addEventListener('click',scan);
-            {'scan();' if not fields and not message else ''}
+            {'scan();' if not any(not k.startswith('_split_') for k in fields) and not message else ''}
           }})();
           </script>""")
 
@@ -721,6 +723,8 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
         if receipt['transaction_id']:
             return redirect('/fuel/receipts/'+receipt_id)
         try:
+            if json.loads(receipt['suggestions_json']).get('_split_suggestions'):
+                raise ValueError('A receipt crop or multiple receipt areas were detected. Use Crop / Separate Receipts, or choose Use Full Original, before saving.')
             if receipt['is_discarded']:
                 raise ValueError('Restore this deleted receipt before saving it.')
             if request.form.get('confirmed')!='yes':
@@ -756,8 +760,9 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
             with closing(db()) as conn:
                 try:
                     if not postgres:conn.execute('BEGIN IMMEDIATE')
-                    latest=run(conn,'SELECT is_discarded FROM fuel_receipts WHERE id=?'+(' FOR UPDATE' if postgres else ''),(receipt_id,)).fetchone()
+                    latest=run(conn,'SELECT is_discarded,suggestions_json FROM fuel_receipts WHERE id=?'+(' FOR UPDATE' if postgres else ''),(receipt_id,)).fetchone()
                     if latest['is_discarded']:raise ValueError('Restore this deleted receipt before saving it.')
+                    if json.loads(latest['suggestions_json']).get('_split_suggestions'):raise ValueError('Separate the detected receipts, or choose Keep as One Receipt, before saving.')
                     existing=run(conn,'SELECT id FROM fuel_transactions WHERE receipt_id=?',(receipt_id,)).fetchone()
                     if not existing:
                         run(conn,'''INSERT INTO fuel_transactions
@@ -872,4 +877,6 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
           <button>Save Receipt Corrections</button><a href='/fuel/receipts/{receipt_id}'>Cancel</a></form></div>
           <h2>Correction History</h2><ul>{history or '<li>No corrections yet.</li>'}</ul></div>"""),code
 
+    from receipt_split import register_receipt_split
+    register_receipt_split(app,db,query,query_one,execute,normalize_sql,page,esc,postgres)
     return matched_driver
