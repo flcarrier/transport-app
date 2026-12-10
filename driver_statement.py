@@ -124,9 +124,11 @@ def register_statements(app, query, query_one, execute, page, esc, postgres, tri
             raise ValueError('Choose an existing driver.')
         loads=[dict(r) for r in query('''SELECT l.*, t.unit_no AS truck_unit FROM loads l LEFT JOIN trucks t ON t.id=l.truck_id
                        WHERE l.driver_id=? AND COALESCE(l.is_deleted,0)=0
-                         AND COALESCE(NULLIF(l.delivery_date,''),l.pickup_date)>=?
-                         AND COALESCE(NULLIF(l.delivery_date,''),l.pickup_date)<=?
-                       ORDER BY COALESCE(NULLIF(l.delivery_date,''),l.pickup_date),l.id''',(driver_id,start,end))]
+                         AND l.pickup_date>=?
+                         AND l.pickup_date<=?
+                       ORDER BY l.pickup_date,l.id''',(driver_id,start,end))]
+        if request.path.startswith('/driver-loads'):
+            loads=[row for row in loads if request.values.get(f"omit_load_{row['id']}")!='1']
         return driver,start,end,loads
 
     def save_report_miles(driver, loads, persist=True):
@@ -139,6 +141,7 @@ def register_statements(app, query, query_one, execute, page, esc, postgres, tri
                         load_id=int(key[len(prefix):])
                     except ValueError:
                         raise ValueError('Invalid trip in the mileage form. Reload the trip list.')
+                    if request.path.startswith('/driver-loads') and request.values.get(f'omit_load_{load_id}')=='1':continue
                     if load_id not in valid_ids:
                         raise ValueError('The mileage form includes a trip outside this driver and date range. Reload the trip list.')
         for row in loads:
@@ -163,7 +166,9 @@ def register_statements(app, query, query_one, execute, page, esc, postgres, tri
             save_report_miles(driver,loads)
         except (ValueError,TypeError) as exc:
             return error(str(exc))
-        return redirect('/driver-loads?'+urlencode(dict(driver_id=driver['id'],start=start,end=end,miles_saved='yes')))
+        params=dict(driver_id=driver['id'],start=start,end=end,miles_saved='yes')
+        params.update({k:'1' for k in request.form if k.startswith('omit_load_') and request.form[k]=='1'})
+        return redirect('/driver-loads?'+urlencode(params))
 
     def statement_data():
         driver,start,end,loads=report_context()
