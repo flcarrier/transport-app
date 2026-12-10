@@ -1888,8 +1888,8 @@ def loads():
               <button type='submit' style='background:#ffdddd;'>Delete Load</button>
             </form>
             <div class='upload-box'><form id='load-save-{l['id']}' method='post' action='/loads/{l['id']}/save-board' enctype='multipart/form-data'>
-              <input type='file' name='file' aria-label='Paperwork for load {l['id']}'><button>Update / Upload</button>
-              <small>Save status and any selected paperwork together.</small>
+              <input type='file' name='file' multiple aria-label='Paperwork for load {l['id']}'><button>Update / Upload</button>
+              <small>Select multiple paperwork files, then save together. Up to 20 files, 12 MB each and 48 MB total.</small>
             </form>{file_html}</div>
           </td>
         </tr>
@@ -2209,15 +2209,21 @@ def save_load_board(load_id):
     status=request.form.get('status','')
     if status not in LOAD_STATUSES:
         return page("<p role='alert'>Choose a valid load status. Nothing was saved.</p><a href='/loads'>Back to Loads</a>"),400
-    attachment=None
-    source=request.files.get('file')
-    if source and source.filename:
+    attachments=[]
+    sources=[source for source in request.files.getlist('file') if source.filename]
+    if len(sources)>20:
+        return page("<p role='alert'>Choose up to 20 paperwork files at once. Nothing was saved.</p><a href='/loads'>Back to Loads</a>"),400
+    total_bytes=0
+    for source in sources:
         if not allowed_file(source.filename):
-            return page("<p role='alert'>This paperwork file type is not supported. Nothing was saved.</p><a href='/loads'>Back to Loads</a>"),400
+            return page("<p role='alert'>A paperwork file type is not supported. Nothing was saved.</p><a href='/loads'>Back to Loads</a>"),400
         data=source.read(12*1024*1024+1)
         if not data or len(data)>12*1024*1024:
-            return page("<p role='alert'>Choose a non-empty paperwork file under 12 MB. Nothing was saved.</p><a href='/loads'>Back to Loads</a>"),400
-        attachment=(source.filename,data)
+            return page("<p role='alert'>Each paperwork file must be non-empty and no larger than 12 MB. Nothing was saved.</p><a href='/loads'>Back to Loads</a>"),400
+        total_bytes+=len(data)
+        if total_bytes>48*1024*1024:
+            return page("<p role='alert'>Choose paperwork files totaling no more than 48 MB. Nothing was saved.</p><a href='/loads'>Back to Loads</a>"),400
+        attachments.append((source.filename,data))
     with closing(db()) as conn:
         cur=conn.cursor()
         try:
@@ -2228,8 +2234,7 @@ def save_load_board(load_id):
             delivery=load['delivery_date']
             if status=='Delivered' and not delivery:delivery=datetime.now().strftime('%Y-%m-%d')
             cur.execute(normalize_sql('UPDATE loads SET status=?,delivery_date=? WHERE id=?'),(status,delivery,load_id))
-            if attachment:
-                name,data=attachment
+            for name,data in attachments:
                 stored_name=f"{load_id}_{uuid.uuid4().hex}_{secure_filename(name)}"
                 now=datetime.now().isoformat()
                 cur.execute(normalize_sql('INSERT INTO billing_attachments (stored_name,original_name,load_id,uploaded_at,data_base64) VALUES (?,?,?,?,?)'),
