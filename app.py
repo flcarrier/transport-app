@@ -176,16 +176,17 @@ BASE_HTML = """
  const forms={'/driver-loads':'driver-report-form','/company-report':'company-report-form'};
  const path=location.pathname,id=forms[path];if(!id)return;
  const form=document.getElementById(id);if(!form)return;
- const key='transport-report-entry-v1:'+path;
+ const account={{ (g.auth_user.id if g.auth_user else 'local')|tojson }};
+ const key='transport-report-entry-v2:'+account+':'+path;
  let clearing=false;
- function read(){try{return JSON.parse(sessionStorage.getItem(key)||'null');}catch(e){return null;}}
- function fields(){return [...form.elements].filter(el=>el.name&&!['file','password','submit','button'].includes(el.type));}
+ function read(){try{return JSON.parse(localStorage.getItem(key)||'null');}catch(e){return null;}}
+ function fields(){return [...form.elements].filter(el=>el.name&&el.name!=='_csrf'&&!['file','password','submit','button'].includes(el.type));}
  function values(){const result={};fields().forEach(el=>result[el.name]=el.type==='checkbox'?el.checked:el.value);return result;}
- function queryFor(data){const params=new URLSearchParams();Object.entries(data).forEach(([name,value])=>{if(!name.startsWith('empty_miles_')&&value!==''&&typeof value==='string')params.set(name,value);});return params.toString();}
- function save(){if(clearing)return;try{const data=values();sessionStorage.setItem(key,JSON.stringify({values:data,query:queryFor(data)}));}catch(e){}}
+ function queryFor(data){const params=new URLSearchParams();Object.entries(data).forEach(([name,value])=>{if(name.startsWith('empty_miles_'))return;if(value===true)params.set(name,'1');else if(value!==''&&typeof value==='string')params.set(name,value);});return params.toString();}
+ function save(){if(clearing)return;try{const data=values();localStorage.setItem(key,JSON.stringify({values:data,query:queryFor(data)}));}catch(e){}}
  const url=new URL(location.href),previous=read();
  if(url.searchParams.get('clear_entry')==='1'){
-   try{sessionStorage.removeItem(key);}catch(e){}history.replaceState(null,'',path);
+   try{localStorage.removeItem(key);}catch(e){}history.replaceState(null,'',path);
  }else if(!url.search&&previous&&previous.values?.driver_id&&previous.values?.start&&previous.values?.end){
    location.replace(path+'?'+previous.query);return;
  }else if(previous?.values){
@@ -194,13 +195,16 @@ BASE_HTML = """
    const same=!explicit||['driver_id','start','end'].every(name=>(current[name]||'')===(data[name]||''));
    if(same)fields().forEach(el=>{if(Object.prototype.hasOwnProperty.call(data,el.name)){if(el.type==='checkbox')el.checked=!!data[el.name];else el.value=data[el.name];}});
  }
+ function showIncludedTrips(){fields().filter(el=>el.name.startsWith('omit_load_')).forEach(el=>{const row=document.querySelector('[data-report-load="'+el.name.slice(10)+'"]');if(row)row.hidden=el.checked;});}
+ showIncludedTrips();
  form.addEventListener('input',save);form.addEventListener('change',save);form.addEventListener('submit',save);
  // Mileage inputs are associated with the form but may sit outside it.
  document.addEventListener('input',event=>{if(event.target.form===form)save();});
+ document.addEventListener('change',event=>{if(event.target.form===form){showIncludedTrips();save();}});
  window.addEventListener('pagehide',save);
  document.querySelectorAll('.nav a').forEach(link=>link.addEventListener('click',save));
  form.querySelector('[data-clear-report]')?.addEventListener('click',()=>{
-   clearing=true;try{sessionStorage.removeItem(key);}catch(e){}
+   clearing=true;try{localStorage.removeItem(key);}catch(e){}
    location.assign(path+'?clear_entry=1');
  });
 })();
@@ -2726,6 +2730,9 @@ def invoices():
         <button name='billing_scope' value='selected'>Save Selected Billing to Folder</button>
       </form>
       <p class='muted'>Downloading does not clear invoices. Clear them after you finish billing.</p>
+      <form method='post' action='/invoices/clear-all' onsubmit="return confirm('Clear all active invoices from this page? They and their paperwork will remain in Invoice Archive.');">
+        <button>Clear All Invoices</button><small>Moves all active invoices to Invoice Archive. Keeps their paperwork.</small>
+      </form>
     </div>
     {invoice_cards}
 
@@ -3076,7 +3083,7 @@ def driver_report():
     )
 
     rows = "<tr><td colspan='13'>Select a driver and run the report.</td></tr>"
-    mileage_rows = "<tr><td colspan='5'>Select a driver and dates, then click Load Trips / Enter Miles.</td></tr>"
+    mileage_rows = "<tr><td colspan='7'>Select a driver and dates, then click Load Trips / Enter Miles.</td></tr>"
     if driver_id:
         sql = """
         SELECT l.*, d.name AS driver_name, c.name AS customer_name
@@ -3088,18 +3095,25 @@ def driver_report():
         params = [driver_id]
 
         if start:
-            sql += " AND COALESCE(NULLIF(l.delivery_date,''), l.pickup_date) >= ?"
+            sql += " AND l.pickup_date >= ?"
             params.append(start)
         if end:
-            sql += " AND COALESCE(NULLIF(l.delivery_date,''), l.pickup_date) <= ?"
+            sql += " AND l.pickup_date <= ?"
             params.append(end)
 
-        sql += " ORDER BY COALESCE(NULLIF(l.delivery_date,''), l.pickup_date) DESC, l.id DESC"
+        sql += " ORDER BY l.pickup_date DESC, l.id DESC"
         data = query(sql, tuple(params))
 
         report_rows = []
         mileage_items = []
+        paperwork={}
+        for attached in query("SELECT f.* FROM load_files f JOIN loads l ON l.id=f.load_id WHERE l.driver_id=? AND COALESCE(l.is_deleted,0)=0 ORDER BY f.uploaded_at,f.id",(driver_id,)):
+            paperwork.setdefault(attached['load_id'],[]).append(attached)
         for r in data:
+            files=''.join(f"<li><a href='/uploads/{html_attr(f['stored_name'])}' target='_blank' rel='noopener'>{html_attr(f['original_name'])}</a></li>" for f in paperwork.get(r['id'],[]))
+            documents=f"<details><summary>View files ({len(paperwork.get(r['id'],[]))})</summary><ul>{files}</ul></details>" if files else 'No files attached'
+            omitted=request.args.get(f"omit_load_{r['id']}")=='1'
+            omit=f"<label><input form='driver-report-form' type='checkbox' style='width:auto;' name='omit_load_{r['id']}' value='1' {'checked' if omitted else ''}> Exclude from report</label>"
             total_miles = driver_trip_total_miles(r)
             empty_value = r["empty_miles"] if r["empty_miles"] is not None else "0"
             mileage_hint = "From Trip Details Total Miles" if total_miles is not None else "Trip Details miles unavailable; check the trip ZIP codes"
@@ -3107,9 +3121,9 @@ def driver_report():
                 f"<tr><td>{html_attr(r['load_no'])}</td><td>{html_attr(r['pickup_date'])}</td>"
                 f"<td>{html_attr(r['origin'])} to {html_attr(r['destination'])}<br><small>{mileage_hint}</small></td>"
                 f"<td>{format_miles(total_miles)}</td>"
-                f"<td><input form='driver-report-form' type='number' min='0' step='0.01' style='min-width:90px;' name='empty_miles_{r['id']}' value='{html_attr(empty_value)}' aria-label='Empty miles for load {r['id']}'></td></tr>")
+                f"<td><input form='driver-report-form' type='number' min='0' step='0.01' style='min-width:90px;' name='empty_miles_{r['id']}' value='{html_attr(empty_value)}' aria-label='Empty miles for load {r['id']}'></td><td>{omit}</td><td>{documents}</td></tr>")
             report_rows.append(
-                f"<tr>"
+                f"<tr data-report-load='{r['id']}' {'hidden' if omitted else ''}>"
                 f"<td>{r['load_no'] or ''}</td>"
                 f"<td>{r['customer_name'] or ''}</td>"
                 f"<td>{r['origin'] or ''}</td>"
@@ -3126,7 +3140,7 @@ def driver_report():
                 f"</tr>"
             )
 
-        mileage_rows = "".join(mileage_items) or "<tr><td colspan='5'>No loads found for this driver and date range.</td></tr>"
+        mileage_rows = "".join(mileage_items) or "<tr><td colspan='7'>No loads found for this driver and date range.</td></tr>"
         rows = "".join(report_rows) or "<tr><td colspan='13'>No loads found for that driver and date range.</td></tr>"
 
     current_driver = next((d for d in drivers if str(d['id']) == str(driver_id)), None)
@@ -3150,8 +3164,8 @@ def driver_report():
       </form>
       <p><strong>{rate_message}</strong></p><p role='status'>{saved_message}</p>
       <p>Load trips for the selected dates, enter empty miles below, then Save Miles or Run / Download PDF. Empty miles default to 0; enter additional empty miles when applicable. Loaded miles automatically come from Trip Details Total Miles.</p>
-      <h2>Paid Miles for This Report</h2>
-      <div style='overflow-x:auto;'><table><tr><th>Trip #</th><th>Pickup Date</th><th>Route</th><th>Loaded Miles</th><th>Empty Miles</th></tr>{mileage_rows}</table></div>
+      <p>Loads are found using pickup dates only. Check Exclude from report to leave a load out of the PDF and pay total; uncheck it to include it again. Loads stay saved. Open View files to see attached paperwork.</p><h2>Paid Miles for This Report</h2>
+      <div style='overflow-x:auto;'><table><tr><th>Trip #</th><th>Pickup Date</th><th>Route</th><th>Loaded Miles</th><th>Empty Miles</th><th>Report choice</th><th>Paperwork</th></tr>{mileage_rows}</table></div>
       <h2>Trip Details</h2>
       <div style='overflow-x:auto;'><table>
         <tr>
@@ -3499,6 +3513,12 @@ def create_invoice_from_load(load_id):
     ))
 
     return redirect("/invoices")
+
+
+@app.route('/invoices/clear-all', methods=['POST'])
+def clear_all_invoices():
+    execute('UPDATE invoices SET is_hidden=1 WHERE COALESCE(is_hidden,0)=0')
+    return redirect('/invoices')
 
 
 @app.route("/invoices/<int:invoice_id>/clear", methods=["POST"])
