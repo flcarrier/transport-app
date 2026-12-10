@@ -11,7 +11,7 @@ def company_totals(loads, fuel, start):
     confirmations=[]
     for load in loads:
         value=amount(load['rate'],optional=True)
-        confirmations.append(dict(load_no=load['load_no'],date=load['delivery_date'] or load['pickup_date'],
+        confirmations.append(dict(load_no=load['load_no'],date=load['pickup_date'],
                                   amount=value.quantize(Decimal('.01'),rounding=ROUND_HALF_UP) if value is not None else None))
     complete=all(r['amount'] is not None for r in confirmations)
     total=sum((r['amount'] for r in confirmations if r['amount'] is not None),Decimal('0'))
