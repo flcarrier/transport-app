@@ -33,6 +33,7 @@ def delete_receipts(conn,receipt_ids,postgres=False,normalize_sql=lambda sql:sql
         run(f"UPDATE card_statement_entries SET is_fuel=1 WHERE id IN (SELECT entry_id FROM card_statement_reviews WHERE transaction_id IN ({txmarks}))",args)
         run(f'DELETE FROM card_statement_reviews WHERE transaction_id IN ({txmarks})',args)
         run(f'DELETE FROM driver_fuel_report_items WHERE transaction_id IN ({txmarks})',args)
+        run(f'DELETE FROM fuel_advance_receipts WHERE transaction_id IN ({txmarks})',args)
         run(f'DELETE FROM fuel_transactions WHERE id IN ({txmarks})',args)
     marks=','.join('?' for _ in targets);args=tuple(sorted(targets))
     batches={r['batch_id'] for r in run(f'SELECT DISTINCT batch_id FROM fuel_receipt_batch_pages WHERE receipt_id IN ({marks})',args).fetchall()}
