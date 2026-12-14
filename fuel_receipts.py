@@ -13,6 +13,8 @@ from io import BytesIO
 from flask import request, redirect, jsonify, send_file
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from receipt_ocr import normalize_text, improve_fields, OCR_HELPERS
+
 PDF_LOCK = threading.Lock()
 
 
@@ -182,7 +184,7 @@ def receipt_upload_controls():
     """
 
 
-def receipt_fields(text):
+def basic_receipt_fields(text):
     """Suggestions only: do not infer a driver from a name printed on a receipt."""
     lines = [re.sub(r'\s+', ' ', line).strip() for line in text[:30000].splitlines() if line.strip()]
     result = dict(purchased_on='', merchant='', gallons='', total='', card='', reference='')
@@ -224,6 +226,11 @@ def receipt_fields(text):
     if len(cards) == 1:
         result['card'] = cards.pop()
     return result
+
+
+def receipt_fields(text):
+    text=normalize_text(text)
+    return improve_fields(text,basic_receipt_fields(text))
 
 
 def receipt_images(data):
@@ -414,8 +421,8 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
         rows=query('''SELECT r.id,r.original_name,r.uploaded_at,r.transaction_id,f.purchased_on,f.cents,d.name AS driver_name
                       FROM fuel_receipts r LEFT JOIN fuel_transactions f ON f.id=r.transaction_id
                       LEFT JOIN drivers d ON d.id=f.driver_id WHERE r.is_discarded=0 ORDER BY r.uploaded_at DESC''')
-        discarded=query('SELECT id,original_name FROM fuel_receipts WHERE is_discarded=1 ORDER BY uploaded_at DESC')
-        restore=''.join(f"<form method='post' action='/fuel/receipts/{r['id']}/restore'>{esc(r['original_name'])} <button>Restore Receipt</button></form>" for r in discarded)
+        discarded=query('SELECT id,original_name FROM fuel_receipts WHERE is_discarded=1 AND suggestions_json NOT LIKE ? ORDER BY uploaded_at DESC',('%"_split_batch"%',))
+        restore=''.join(f"<p>{esc(r['original_name'])} <a href='/fuel/receipts/{r['id']}/delete'>Permanently Delete Receipt</a></p>" for r in discarded)
         items=''.join(f"<tr><td><a href='/fuel/receipts/{r['id']}'>{esc(r['original_name'])}</a></td>"
                       f"<td>{esc(r['driver_name'] or 'Review needed')}</td><td>{esc(r['purchased_on'] or '')}</td>"
                       f"<td>{('$'+format(r['cents']/100,',.2f')) if r['cents'] is not None else ''}</td>"
@@ -426,7 +433,7 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
           <p>Card digits suggest a driver only when the match is unique. Cash or unreadable cards can be assigned manually.</p>
           <p><a href='/fuel'>Fuel Reports</a> · <a href='/driver-loads'>Driver Reports</a></p>
           <div style='overflow:auto;'><table><tr><th>Receipt</th><th>Driver</th><th>Purchase date</th><th>Total</th><th>Status</th><th>Actions</th></tr>{items}</table></div>
-          <details><summary>Deleted receipts / discarded drafts</summary>{restore or '<p>No discarded drafts.</p>'}</details></div>""")
+          {('<details><summary>Previously deleted receipts</summary>'+restore+'</details>') if restore else ''}</div>""")
 
     def upload_multiple(uploads):
         if len(uploads) > 20:
@@ -553,6 +560,19 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
         if not isinstance(text,str) or len(text)>30000:
             return jsonify(error='Receipt text is too large.'),400
         suggestions=receipt_fields(text)
+        alternatives=body.get('alternatives',[])
+        if not isinstance(alternatives,list) or len(alternatives)>6 or any(not isinstance(t,str) or len(t)>30000 for t in alternatives):
+            return jsonify(error='Invalid alternative receipt readings.'),400
+        conflicts=[]
+        for alternative in alternatives:
+            other=receipt_fields(alternative)
+            for field in ('total','gallons','card','purchased_on'):
+                first=suggestions.get(field);second=other.get(field)
+                if not first or not second:continue
+                same=(Decimal(first)==Decimal(second)) if field in ('total','gallons') else (first.endswith(second) or second.endswith(first)) if field=='card' else first==second
+                if not same and field not in conflicts:conflicts.append(field)
+        for field in conflicts:suggestions[field]=''
+        if conflicts:suggestions['reading_note']='The readings disagree on '+', '.join(conflicts)+'. Enter those values from the receipt.'
         match=matched_driver(suggestions['card'])
         suggestions['driver_id']=str(match['id']) if match else ''
         suggestions['match_note']=('Card match suggests '+match['name']+'. Please confirm.' if match else
@@ -563,7 +583,7 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
 
     def review(receipt, values=None, message='', duplicate=False):
         if receipt['is_discarded']:
-            return page(f"<div class='card'><h1>Deleted Receipt</h1><p>This receipt is excluded from current fuel totals and reconciliation.</p><form method='post' action='/fuel/receipts/{receipt['id']}/restore'><button>Restore Receipt</button></form><a href='/fuel/receipts'>All receipts</a></div>")
+            return page(f"<div class='card'><h1>Deleted Receipt</h1><p>This receipt is excluded from current fuel totals and reconciliation.</p><a href='/fuel/receipts/{receipt['id']}/delete'>Permanently Delete Receipt</a><a href='/fuel/receipts'>All receipts</a></div>")
         fields=dict(json.loads(receipt['suggestions_json']))
         if values is not None:
             fields.update({k:values.get(k,'') for k in ('purchased_on','merchant','location','gallons','total','card','reference','driver_id')})
@@ -652,6 +672,7 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
                 document.head.appendChild(script);
               }});
             }}
+            {OCR_HELPERS}
             async function scan() {{
               if(busy)return; busy=true;cancelled=false;read.disabled=true;save.disabled=true;
               const timeout=setTimeout(()=>{{cancelled=true;if(worker)worker.terminate().catch(()=>{{}});save.disabled=false;status.textContent='Automatic reading took too long. Enter the details manually.';}},90000);
@@ -659,14 +680,14 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
                 status.textContent='Loading automatic receipt reader…'; await loadOcr();
                 if(cancelled)return;
                 worker=await Tesseract.createWorker('eng',1,{{logger:m=>{{if(!cancelled&&m.status==='recognizing text')status.textContent='Reading receipt: '+Math.round(m.progress*100)+'%';}}}});
-                let text='';
-                for(const url of urls){{ if(cancelled)return;const result=await worker.recognize(url);text+=result.data.text+'\\n';}}
+                let text='',alternatives=[];
+                for(const url of urls){{if(cancelled)return;const result=await readReceiptPage(worker,url,()=>cancelled,status);text+=result.text+'\\n';alternatives.push(...result.alternatives);}}
                 if(cancelled)return;
-                const response=await fetch('/fuel/receipts/{receipt['id']}/extract',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{text}})}});
+                const response=await fetch('/fuel/receipts/{receipt['id']}/extract',{{method:'POST',headers:{{'Content-Type':'application/json'}},body:JSON.stringify({{text,alternatives}})}});
                 const result=await response.json();if(!response.ok)throw new Error('Could not read receipt');
                 for(const [name,value] of Object.entries(result)){{const input=form.elements.namedItem(name);if(input&&input.dataset.edited!=='yes')input.value=value||'';}}
                 document.getElementById('card-match').textContent=result.match_note;
-                status.textContent='Suggested details are ready. Check every field against the receipt before saving.';
+                status.textContent=(result.reading_note||'Suggested details are ready.')+' Check every field against the receipt before saving.';
               }} catch(error) {{if(!cancelled)status.textContent='Automatic reading could not finish. You can enter the details manually below.';}}
               finally {{clearTimeout(timeout);if(worker)await worker.terminate().catch(()=>{{}});worker=null;busy=false;read.disabled=false;save.disabled=false;}}
             }}
@@ -688,31 +709,26 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
             if request.form.get('confirmed')!='yes':return fail('Confirm Delete Receipt before continuing.')
             with closing(db()) as conn:
                 try:
-                    if not postgres:conn.execute('BEGIN IMMEDIATE')
-                    current=run(conn,'SELECT * FROM fuel_receipts WHERE id=?'+(' FOR UPDATE' if postgres else ''),(receipt_id,)).fetchone()
-                    if current['transaction_id']:
-                        run(conn,'SELECT id FROM fuel_transactions WHERE id=?'+(' FOR UPDATE' if postgres else ''),(current['transaction_id'],)).fetchone()
-                        covered=run(conn,'SELECT report_id FROM driver_fuel_report_items WHERE transaction_id=? AND active=1',(current['transaction_id'],)).fetchone()
-                        if covered:return fail('This receipt belongs to a saved fuel report. Void that report coverage before deleting the receipt. Original saved reports are preserved.',409)
-                    run(conn,'UPDATE fuel_receipts SET is_discarded=1 WHERE id=?',(receipt_id,))
+                    from receipt_delete import delete_receipts
+                    delete_receipts(conn,[receipt_id],postgres,normalize_sql)
                     conn.commit()
+                except ValueError as exc:
+                    conn.rollback();return fail(str(exc),409)
                 except Exception:
                     conn.rollback();raise
             return redirect('/fuel/receipts')
         return page(f"""<div class='card'><h1>Delete Receipt</h1><p>{esc(receipt['original_name'])}</p>
-          <p>This removes the receipt from current fuel totals and available reconciliation matches. The original is kept so you can restore it under Deleted receipts / discarded drafts.</p>
-          <form method='post'><label><input type='checkbox' name='confirmed' value='yes' required style='width:auto;'> Delete this receipt and exclude its fuel purchase.</label><button>Confirm Delete Receipt</button></form>
+          <p>This permanently deletes the receipt image, its fuel entry and saved duplicate check. It cannot be restored. You can upload a replacement afterward. Separate active cropped receipts are kept.</p>
+          <form method='post'><label><input type='checkbox' name='confirmed' value='yes' required style='width:auto;'> Permanently delete this receipt and its fuel purchase. This cannot be undone.</label><button>Confirm Delete Receipt</button></form>
           <a href='/fuel/receipts/{receipt_id}'>Cancel</a></div>""")
 
     @app.route('/fuel/receipts/<receipt_id>/discard',methods=['POST'])
     def discard_receipt(receipt_id):
-        execute('UPDATE fuel_receipts SET is_discarded=1 WHERE id=? AND transaction_id IS NULL',(receipt_id,))
-        return redirect('/fuel/receipts')
+        return redirect('/fuel/receipts/'+receipt_id+'/delete')
 
     @app.route('/fuel/receipts/<receipt_id>/restore',methods=['POST'])
     def restore_receipt(receipt_id):
-        execute('UPDATE fuel_receipts SET is_discarded=0 WHERE id=?',(receipt_id,))
-        return redirect('/fuel/receipts/'+receipt_id)
+        return fail('Permanently deleted receipts cannot be restored. Upload the replacement receipt instead.',410)
 
     @app.route('/fuel/receipts/<receipt_id>/save',methods=['POST'])
     def save_receipt(receipt_id):
