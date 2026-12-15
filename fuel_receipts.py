@@ -564,10 +564,11 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
         if not isinstance(alternatives,list) or len(alternatives)>6 or any(not isinstance(t,str) or len(t)>30000 for t in alternatives):
             return jsonify(error='Invalid alternative receipt readings.'),400
         conflicts=[]
-        for alternative in alternatives:
-            other=receipt_fields(alternative)
-            for field in ('total','gallons','card','purchased_on'):
+        readings=[suggestions]+[receipt_fields(alternative) for alternative in alternatives]
+        for other in readings[1:]:
+            for field in ('total','gallons','card','purchased_on','reference'):
                 first=suggestions.get(field);second=other.get(field)
+                if not first and second:suggestions[field]=second;continue
                 if not first or not second:continue
                 same=(Decimal(first)==Decimal(second)) if field in ('total','gallons') else (first.endswith(second) or second.endswith(first)) if field=='card' else first==second
                 if not same and field not in conflicts:conflicts.append(field)
