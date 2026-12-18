@@ -51,7 +51,12 @@ def register_company_report(app,query,query_one,page,esc,controls,statement_data
               AND f.purchased_on<=? AND (f.purchased_on>=? OR NOT EXISTS
                 (SELECT 1 FROM driver_fuel_report_items i WHERE i.transaction_id=f.id AND i.active=1))
             ORDER BY f.purchased_on,f.transaction_no,f.id''',(driver['id'],driver['fuel_card'] or '',end,start))]
+        all_fuel=fuel
+        excluded=[row for row in all_fuel if request.values.get('omit_fuel_'+row['id'])=='1']
+        fuel=[row for row in all_fuel if request.values.get('omit_fuel_'+row['id'])!='1']
         company=company_totals(loads,fuel,start)
+        company['all_fuel']=all_fuel
+        company['excluded_fuel']=excluded
         pay=calculate(trips,info['pay_rate'],adjustments)
         company.update(fuel_mileage_comparison(pay,company['gallons']))
         company['total_costs']=(pay['check']+company['fuel_cost']) if pay['check'] is not None else None
@@ -60,6 +65,10 @@ def register_company_report(app,query,query_one,page,esc,controls,statement_data
         info['company_report']=company
         if driver['is_deleted']:
             info['notes']='Historical report for a deleted driver profile. Fuel saved to a current driver profile is not included. Select the current driver profile for current receipts.'
+        if excluded:
+            excluded_cost=Decimal(sum(row['cents'] for row in excluded))/100
+            note=f"Excluded from this company report only: {len(excluded)} fuel entry(s), ${excluded_cost:,.2f}. Their gallons and costs are not included; saved receipts and fuel history are retained."
+            info['notes']=' '.join(filter(None,[info.get('notes',''),note]))
         if not request.values.get('statement_no','').strip():
             info['statement_no']=f"CO-{driver['id']}-{start.replace('-','')}-{end.replace('-','')}"
         return driver,start,end,loads,info,trips,adjustments,company
@@ -119,9 +128,11 @@ def register_company_report(app,query,query_one,page,esc,controls,statement_data
                 f"<td>{money(amount(load['rate'],optional=True))}</td><td>{esc(load['status'])}</td></tr>" for load in
                 [dict(load,customer_name=customers.get(load['customer_id'],'')) for load in loads])
             fuel_rows=''
-            for row in company['fuel']:
+            for row in company['all_fuel']:
                 receipt=f"<a href='/fuel/receipts/{esc(row['receipt_id'])}'>View receipt</a>" if row['receipt_id'] else 'Imported fuel'
-                fuel_rows+=f"<tr><td>{esc(row['purchased_on'])}</td><td>{esc(row['transaction_no'])}</td><td>{esc(row['merchant'])}<br>{esc(row['location'])}</td><td>{esc(row['gallons'])}</td><td>{money(Decimal(row['cents'])/100)}</td><td>{'Earlier unreported fuel' if row['purchased_on']<start else 'Within date range'}</td><td>{receipt}</td></tr>"
+                omitted=request.args.get('omit_fuel_'+row['id'])=='1'
+                checkbox=f"<label><input form='company-report-form' type='checkbox' style='width:auto;' name='omit_fuel_{esc(row['id'])}' value='1' {'checked' if omitted else ''}> Exclude from this report</label>"
+                fuel_rows+=f"<tr><td>{checkbox}<strong>{'Excluded' if omitted else 'Included'}</strong></td><td>{esc(row['purchased_on'])}</td><td>{esc(row['transaction_no'])}</td><td>{esc(row['merchant'])}<br>{esc(row['location'])}</td><td>{esc(row['gallons'])}</td><td>{money(Decimal(row['cents'])/100)}</td><td>{'Earlier unreported fuel' if row['purchased_on']<start else 'Within date range'}</td><td>{receipt}</td></tr>"
             rate=f"${pay['rate']:.4f} per mile" if pay['rate'] is not None else 'Not set in driver profile'
             report=f"""<div class='card'><h2>{esc(driver['name'])} — Company Report</h2><p>{start} through {end} · Driver rate: {rate}</p>
               <table>{totals}</table>{comparison}<p>Confirmation amounts use each load's saved rate; they do not indicate whether the broker has paid.</p>
@@ -131,7 +142,9 @@ def register_company_report(app,query,query_one,page,esc,controls,statement_data
               <h2>Paid Miles for This Report</h2><div style='overflow:auto;'><table><tr><th>Trip #</th><th>Date</th><th>Route</th><th>Loaded miles</th><th>Empty miles</th><th>Total miles</th><th>Driver pay</th></tr>{miles or '<tr><td colspan="7">No trips in the selected date range.</td></tr>'}</table></div>
               <h2>Trip Details / Confirmation Amounts</h2><div style='overflow:auto;'><table><tr><th>Load #</th><th>Customer</th><th>Origin</th><th>Origin ZIP</th><th>Stop 1</th><th>Stop 1 ZIP</th><th>Stop 2</th><th>Stop 2 ZIP</th><th>Destination</th><th>Destination ZIP</th><th>Confirmation amount</th><th>Status</th></tr>{detail}</table></div>
               <h2>Fuel Purchases</h2><p>{company['receipt_count']} approved scanned receipt(s) in selected dates: {company['receipt_gallons']:,.3f} gallons / {money(company['receipt_cost'])}.</p><p>Gallons and costs come from saved receipts/imports. Within-date purchases are shown even if already included in a fuel report. Older purchases are included only when no prior report covers them.</p>
-              <div style='overflow:auto;'><table><tr><th>Purchase date</th><th>Transaction</th><th>Station / location</th><th>Gallons</th><th>Fuel cost</th><th>Coverage</th><th>Receipt</th></tr>{fuel_rows or '<tr><td colspan="7">No matching fuel purchases found.</td></tr>'}</table></div>
+              <p>Check Exclude from this report beside any fuel purchase that does not belong, then click Apply Fuel Selection to recalculate. Uncheck it to include it again. Receipts stay saved; these choices also apply to the PDF and stay when you switch tabs. {len(company['excluded_fuel'])} entry(s) excluded.</p>
+              <button form='company-report-form' formaction='/company-report' formmethod='get'>Apply Fuel Selection</button>
+              <div style='overflow:auto;'><table><tr><th>Report selection</th><th>Purchase date</th><th>Transaction</th><th>Station / location</th><th>Gallons</th><th>Fuel cost</th><th>Coverage</th><th>Receipt</th></tr>{fuel_rows or '<tr><td colspan="8">No matching fuel purchases found.</td></tr>'}</table></div>
               <p>Previewing or downloading this company report does not mark fuel as reported. Record coverage in Fuel Reports after reviewing it.</p></div>"""
         return page(f"""<div class='card'><h1>Company Report</h1>{notice}
           <form id='company-report-form' method='post' action='/company-report/pdf'>
@@ -152,7 +165,9 @@ def register_company_report(app,query,query_one,page,esc,controls,statement_data
             save_miles(driver,loads)
         except (ValueError,TypeError) as exc:
             return error(str(exc))
-        return redirect('/company-report?'+urlencode(dict(driver_id=driver['id'],start=start,end=end)))
+        params=dict(driver_id=driver['id'],start=start,end=end)
+        params.update({'omit_fuel_'+row['id']:'1' for row in company['excluded_fuel']})
+        return redirect('/company-report?'+urlencode(params))
 
     @app.route('/company-report/pdf',methods=['GET','POST'])
     def company_report_pdf():
