@@ -10,6 +10,11 @@ from flask import request,redirect,send_file
 PAID={'paid','completed','posted','settled'}
 TERMINAL={'canceled','cancelled','failed','rejected','returned'}
 HEADERS={'Payment Type','From','To','Amount','Status','Effective Date','Confirmation or Transaction Number'}
+PURPOSE_HEADERS={'memo','payment memo','note','notes','payment note','payment notes','message','payment message','description','payment description','purpose','payment purpose','details','payment details'}
+
+def fuel_purpose(row,columns):
+    text=' '.join(str(row.get(column) or '') for column in columns).casefold()
+    return bool(re.search(r'\bfuel\b',text)) and not re.search(r'\b(?:not|non|no)\s*[-:]?\s*fuel\b',text)
 
 def money_cents(value,signed=False):
     try:
@@ -32,10 +37,13 @@ def parse_zelle(data):
     except UnicodeDecodeError:text=data.decode('cp1252')
     reader=csv.DictReader(StringIO(text,newline=''))
     if not HEADERS.issubset(set(reader.fieldnames or [])):raise ValueError('Use the Zelle CSV export with From, To, Amount, Status, Effective Date, and Confirmation or Transaction Number columns.')
+    purpose_columns=[column for column in reader.fieldnames if name_key(column) in PURPOSE_HEADERS]
+    if not purpose_columns:raise ValueError('Nothing imported. This CSV has no payment memo, notes or description column. Export the Zelle payment notes so only payments marked fuel can be imported. Driver names alone do not identify fuel advances.')
     rows=[];seen={}
     for line,row in enumerate(reader,2):
         if line>5001:raise ValueError('Upload no more than 5,000 statement rows.')
         if not str(row.get('Payment Type','')).strip().casefold().startswith('zelle'):continue
+        if not fuel_purpose(row,purpose_columns):continue
         try:
             account=row['From'].strip();recipient=row['To'].strip();reference=row['Confirmation or Transaction Number'].strip();status=row['Status'].strip()
             date=date_value(row['Effective Date']);cents=money_cents(row['Amount'])
@@ -49,7 +57,7 @@ def parse_zelle(data):
                 continue
             seen[key]=entry;rows.append(entry)
         except (KeyError,AttributeError,TypeError,ValueError) as exc:raise ValueError(f'CSV line {line}: {exc}')
-    if not rows:raise ValueError('No Zelle payments were found in this file.')
+    if not rows:raise ValueError('Nothing imported. No Zelle payments marked fuel were found in the payment memo, notes or description. Other payments were excluded.')
     return rows
 
 def receipt_fingerprint(row):
@@ -286,7 +294,8 @@ def register_advances(app,db,query,query_one,execute,normalize_sql,page,esc,post
         if batch:
             count=query_one('SELECT COUNT(*) n FROM fuel_advance_batch_items WHERE batch_id=?',(batch,))['n'];notice=f"<p role='status'>Statement saved: {count} Zelle payment(s). Reuploads do not add duplicate transfers. Review which paid transfers are fuel advances below.</p>"
         return page(f"""<div class='card'><h1>Fuel Advances</h1>{notice}<p>Reconcile money sent in advance against the driver's approved fuel receipts. Pending, canceled and failed transfers are excluded. Importing a statement does not create fuel expenses or initiate payments.</p>
-          <form method='post' action='/fuel/advances/import' enctype='multipart/form-data'><label>Zelle bank statement CSV<input type='file' name='file' accept='.csv,text/csv' required></label><button>Upload Zelle Statement</button></form>
+          <p>Only Zelle payments explicitly marked fuel in a payment memo, notes, description or purpose column are imported. Other payments are skipped. A bank export without payment notes cannot identify fuel advances.</p>
+          <form method='post' action='/fuel/advances/import' enctype='multipart/form-data'><label>Zelle bank statement CSV with payment notes<input type='file' name='file' accept='.csv,text/csv' required></label><button>Upload Zelle Statement</button></form>
           <form method='get'><label>Driver<select name='driver_id' required>{options(chosen)}</select></label><button>Open Driver Reconciliation</button></form></div>{setup}{report}{receipt_html}
           <details class='card'><summary>Bank recipient names / driver assignments</summary><p>These defaults apply to new and unreviewed transfers. Previously reviewed fuel advances keep their assigned driver.</p>{recipient_html or '<p>Upload a statement first.</p>'}</details>
           <div class='card'><h2>Review Zelle Transfers</h2><p>Select paid transfers that were fuel advances, then choose the driver. Other transfers can be excluded. Unreviewed transfers are not counted.</p>
