@@ -183,11 +183,14 @@ BASE_HTML = """
  function read(){try{return JSON.parse(localStorage.getItem(key)||'null');}catch(e){return null;}}
  function fields(){return [...form.elements].filter(el=>el.name&&el.name!=='_csrf'&&!['file','password','submit','button'].includes(el.type));}
  function values(){const result={};fields().forEach(el=>result[el.name]=el.type==='checkbox'?el.checked:el.value);return result;}
+ function fuelKey(data){return path==='/company-report'&&data.driver_id&&data.start&&data.end?key+':fuel:'+data.driver_id+':'+data.start+':'+data.end:null;}
+ function fuelFields(){return fields().filter(el=>el.name.startsWith('omit_fuel_')&&el.type==='checkbox');}
+ const renderedValues=values(),loadedFuelKey=fuelKey(renderedValues);
  function queryFor(data){const params=new URLSearchParams();Object.entries(data).forEach(([name,value])=>{if(name.startsWith('empty_miles_'))return;if(value===true)params.set(name,'1');else if(value!==''&&typeof value==='string')params.set(name,value);});return params.toString();}
- function save(){if(clearing)return;try{const data=values();localStorage.setItem(key,JSON.stringify({values:data,query:queryFor(data)}));}catch(e){}}
+ function save(){if(clearing)return;try{const data=values();localStorage.setItem(key,JSON.stringify({values:data,query:queryFor(data)}));if(loadedFuelKey&&fuelKey(data)===loadedFuelKey&&fuelFields().length)localStorage.setItem(loadedFuelKey,JSON.stringify(fuelFields().filter(el=>el.checked).map(el=>el.name)));}catch(e){}}
  const url=new URL(location.href),previous=read();
  if(url.searchParams.get('clear_entry')==='1'){
-   try{localStorage.removeItem(key);}catch(e){}history.replaceState(null,'',path);
+   try{const scope=previous?.values&&fuelKey(previous.values);if(scope)localStorage.removeItem(scope);localStorage.removeItem(key);}catch(e){}history.replaceState(null,'',path);
  }else if(!url.search&&previous&&previous.values?.driver_id&&previous.values?.start&&previous.values?.end){
    location.replace(path+'?'+previous.query);return;
  }else if(previous?.values){
@@ -195,6 +198,15 @@ BASE_HTML = """
    const explicit=url.searchParams.has('driver_id')||url.searchParams.has('start')||url.searchParams.has('end');
    const same=!explicit||['driver_id','start','end'].every(name=>(current[name]||'')===(data[name]||''));
    if(same)fields().forEach(el=>{if(Object.prototype.hasOwnProperty.call(data,el.name)){if(el.type==='checkbox')el.checked=!!data[el.name];else el.value=data[el.name];}});
+ }
+ if(loadedFuelKey){
+   let savedFuel=null;try{savedFuel=JSON.parse(localStorage.getItem(loadedFuelKey)||'null');}catch(e){}
+   if(Array.isArray(savedFuel))fuelFields().forEach(el=>el.checked=savedFuel.includes(el.name));
+   // Restored choices must be applied on the server too, so displayed totals match the checkboxes.
+   if(fuelFields().some(el=>el.checked!==!!renderedValues[el.name])){
+     const params=new URLSearchParams(url.search);fuelFields().forEach(el=>{if(el.checked)params.set(el.name,'1');else params.delete(el.name);});
+     save();location.replace(path+'?'+params.toString());return;
+   }
  }
  function showIncludedTrips(){fields().filter(el=>el.name.startsWith('omit_load_')).forEach(el=>{const row=document.querySelector('[data-report-load="'+el.name.slice(10)+'"]');if(row)row.hidden=el.checked;});}
  showIncludedTrips();
@@ -205,7 +217,7 @@ BASE_HTML = """
  window.addEventListener('pagehide',save);
  document.querySelectorAll('.nav a').forEach(link=>link.addEventListener('click',save));
  form.querySelector('[data-clear-report]')?.addEventListener('click',()=>{
-   clearing=true;try{localStorage.removeItem(key);}catch(e){}
+   clearing=true;try{if(loadedFuelKey)localStorage.removeItem(loadedFuelKey);localStorage.removeItem(key);}catch(e){}
    location.assign(path+'?clear_entry=1');
  });
 })();
