@@ -60,6 +60,14 @@ def is_posted(entry):
     return str(entry['status'] or '').strip().casefold() in ('cleared','posted','settled')
 
 
+def statement_status(value):
+    original=str(value or '').strip()
+    if original.casefold() in ('cleared','posted','settled'):
+        return 'Posted' if original.casefold()=='posted' else 'Posted ('+original+')'
+    if original.casefold()=='pending':return 'Pending'
+    return original or 'Not provided'
+
+
 def reconcile(entries,receipts,mapping,reviews):
     receipts={r['id']:dict(r) for r in receipts}
     excluded_ids={r['id'] for r in entries if not is_posted(r)}
@@ -176,6 +184,10 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
             columns=['Date','Description','Debit','Credit','Member Name','Status']
             values=[[r['purchased_on'],r['description'],f"{r['debit_cents']/100:.2f}" if r['debit_cents'] else '',f"{r['credit_cents']/100:.2f}" if r['credit_cents'] else '',r['member_name'],r['status']] for r in query('SELECT * FROM card_statement_entries WHERE batch_id=? ORDER BY line_no',(batch,))]
             notice='<p>The original file was not retained for this older upload. These are its imported entries. Upload the same CSV again to enable downloading the original; existing reconciliation decisions will be kept.</p>'
+        status_column=next((n for n,value in enumerate(columns) if value.strip().casefold()=='status'),None)
+        if status_column is not None:
+            columns[status_column]='Statement status (pending / posted)'
+            values=[[statement_status(value) if n==status_column else value for n,value in enumerate(row)] for row in values]
         header=''.join(f'<th>{esc(value)}</th>' for value in columns)
         rows=''.join('<tr data-statement-row>'+''.join(f'<td>{esc(value)}</td>' for value in row)+'</tr>' for row in values)
         return page(f"""<div class='card'><h1>Uploaded Statement</h1><p>{esc(record['original_name'])} · {len(values)} entries</p>{notice}
@@ -310,7 +322,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
             amount=row['debit_cents'] or -row['credit_cents']
             cards+=f"""<article class='card' id='entry-{row['id']}' data-reconcile-entry>
               <h3>{row['date']} - ${amount/100:,.2f} - {esc(row['description'])}</h3>
-              <p>{esc(row['member'])} → {esc(names.get(row['driver_id'],'Unassigned driver'))} · Statement: {esc(row['status'])}</p>
+              <p>{esc(row['member'])} → {esc(names.get(row['driver_id'],'Unassigned driver'))} · Statement: {esc(statement_status(row['status']))}</p>
               <p style='color:{color};font-weight:bold;'>{esc(row['result'])}</p><p>{esc(row['note'])}</p><p>{links}</p>
               <form method='post' action='/fuel/reconciliation/{batch}/entries/{row['id']}/review'>
               <label>Approved receipt<select name='transaction_id'><option value=''>Choose a receipt to confirm</option>{candidates}</select></label>
