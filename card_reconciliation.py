@@ -1,5 +1,6 @@
 """Credit-card statement evidence and receipt reconciliation, separate from fuel charges."""
 import csv
+import base64
 import hashlib
 import json
 import re
@@ -109,6 +110,7 @@ def reconcile(entries,receipts,mapping,reviews):
 
 def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,esc,postgres):
     execute('''CREATE TABLE IF NOT EXISTS card_statement_batches(id TEXT PRIMARY KEY,original_name TEXT NOT NULL,uploaded_at TEXT NOT NULL)''')
+    execute('''CREATE TABLE IF NOT EXISTS card_statement_sources(batch_id TEXT PRIMARY KEY REFERENCES card_statement_batches(id),original_base64 TEXT NOT NULL)''')
     execute('''CREATE TABLE IF NOT EXISTS card_statement_entries(id TEXT PRIMARY KEY,batch_id TEXT NOT NULL,line_no INTEGER NOT NULL,
         purchased_on TEXT NOT NULL,description TEXT NOT NULL,member_name TEXT NOT NULL,status TEXT NOT NULL,
         debit_cents INTEGER NOT NULL,credit_cents INTEGER NOT NULL,is_fuel INTEGER NOT NULL,UNIQUE(batch_id,line_no))''')
@@ -130,7 +132,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
     @app.get('/fuel/reconciliation')
     def statement_home():
         batches=query('SELECT * FROM card_statement_batches ORDER BY uploaded_at DESC')
-        history=''.join(f"<li><a href='/fuel/reconciliation/{r['id']}'>{esc(r['original_name'])}</a> - {esc(r['uploaded_at'])}</li>" for r in batches)
+        history=''.join(f"<li><a href='/fuel/reconciliation/{r['id']}'>{esc(r['original_name'])}</a> - {esc(r['uploaded_at'])} · <a href='/fuel/reconciliation/{r['id']}/statement' target='_blank' rel='noopener'>Open Uploaded Statement</a></li>" for r in batches)
         return page(f"""<div class='card'><h1>Card Statement Reconciliation</h1>
           <p>Upload the driver credit-card CSV, assign each Member Name to a driver, then compare charges with approved scanned receipts. Statement uploads do not create fuel purchases or change driver pay.</p>
           <form method='post' action='/fuel/reconciliation/upload' enctype='multipart/form-data'>
@@ -151,11 +153,38 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
                         for row in entries:
                             run(conn,'''INSERT INTO card_statement_entries(id,batch_id,line_no,purchased_on,description,member_name,status,debit_cents,credit_cents,is_fuel)
                                 VALUES (?,?,?,?,?,?,?,?,?,?)''',(uuid.uuid4().hex,batch,row['line_no'],row['date'],row['description'],row['member'],row['status'],row['debit_cents'],row['credit_cents'],int(row['fuel'])))
+                    run(conn,'INSERT INTO card_statement_sources(batch_id,original_base64) VALUES (?,?) ON CONFLICT(batch_id) DO NOTHING',(batch,base64.b64encode(data).decode('ascii')))
                     conn.commit()
                 except Exception:conn.rollback();raise
             return redirect('/fuel/reconciliation/'+batch)
         except ValueError as exc:return fail(str(exc))
         except Exception:app.logger.exception('Statement import failed');return fail('The statement could not be imported. Please try again.',409)
+    @app.get('/fuel/reconciliation/<batch>/statement')
+    def open_statement(batch):
+        record=query_one('SELECT * FROM card_statement_batches WHERE id=?',(batch,))
+        if not record:return fail('Statement not found.',404)
+        source=query_one('SELECT original_base64 FROM card_statement_sources WHERE batch_id=?',(batch,))
+        if source:
+            data=base64.b64decode(source['original_base64'])
+            if request.args.get('download')=='1':
+                return send_file(BytesIO(data),mimetype='text/csv',as_attachment=True,download_name=record['original_name'].replace('\\','/').split('/')[-1])
+            try:text=data.decode('utf-8-sig')
+            except UnicodeDecodeError:text=data.decode('cp1252')
+            reader=csv.reader(StringIO(text,newline=''));columns=next(reader,[]);values=[row for row in reader if any(row)]
+            notice=f"<p><a href='?download=1'>Download Original CSV</a></p>"
+        else:
+            columns=['Date','Description','Debit','Credit','Member Name','Status']
+            values=[[r['purchased_on'],r['description'],f"{r['debit_cents']/100:.2f}" if r['debit_cents'] else '',f"{r['credit_cents']/100:.2f}" if r['credit_cents'] else '',r['member_name'],r['status']] for r in query('SELECT * FROM card_statement_entries WHERE batch_id=? ORDER BY line_no',(batch,))]
+            notice='<p>The original file was not retained for this older upload. These are its imported entries. Upload the same CSV again to enable downloading the original; existing reconciliation decisions will be kept.</p>'
+        header=''.join(f'<th>{esc(value)}</th>' for value in columns)
+        rows=''.join('<tr data-statement-row>'+''.join(f'<td>{esc(value)}</td>' for value in row)+'</tr>' for row in values)
+        return page(f"""<div class='card'><h1>Uploaded Statement</h1><p>{esc(record['original_name'])} · {len(values)} entries</p>{notice}
+          <p><a href='/fuel/reconciliation/{batch}'>Back to Reconciliation</a></p>
+          <label>Search statement<input id='statement-search' type='search' placeholder='Amount, date, driver or station'></label>
+          <p id='statement-count'>{len(values)} entries shown. Includes payments, credits and any pending entries as uploaded.</p>
+          <div style='overflow:auto;'><table><thead><tr>{header}</tr></thead><tbody>{rows}</tbody></table></div></div>
+          <script>document.getElementById('statement-search').addEventListener('input',event=>{{const term=event.target.value.toLowerCase().trim();let count=0;document.querySelectorAll('[data-statement-row]').forEach(row=>{{row.hidden=!!term&&!row.innerText.toLowerCase().includes(term);if(!row.hidden)count++;}});document.getElementById('statement-count').textContent=count+' entries shown';}});</script>""")
+
     @app.post('/fuel/reconciliation/<batch>/members')
     def statement_members(batch):
         if not query_one('SELECT id FROM card_statement_batches WHERE id=?',(batch,)):return fail('Statement not found.',404)
@@ -291,6 +320,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
               <button name='action' value='ignored'>Exclude with Reason</button>
               <button name='action' value='fuel'>Treat as Fuel</button><button name='action' value='reset'>Reset Review</button></form></article>"""
         return page(f"""<div class='card'><h1>Statement Reconciliation</h1><p>{esc(record['original_name'])} · {len(rows)} cleared / posted / settled transactions</p>
+          <p><a href='/fuel/reconciliation/{batch}/statement' target='_blank' rel='noopener'>Open Uploaded Statement</a></p>
           <p>Pending and other unposted statement charges are excluded from matching, duplicate checks and missing-receipt reports.</p>
           <details><summary>Excluded pending / unposted charges ({len(excluded)})</summary><ul>{excluded_html or '<li>None.</li>'}</ul></details>
           <p>{totals}</p><p>Matches use approved receipts and your driver assignments. A receipt can reconcile only one charge. Recheck flagged date/amount differences. Uploading this statement never adds another fuel purchase.</p>
