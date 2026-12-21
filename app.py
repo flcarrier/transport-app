@@ -184,7 +184,7 @@ BASE_HTML = """
  function fields(){return [...form.elements].filter(el=>el.name&&el.name!=='_csrf'&&!['file','password','submit','button'].includes(el.type));}
  function values(){const result={};fields().forEach(el=>result[el.name]=el.type==='checkbox'?el.checked:el.value);return result;}
  function fuelKey(data){return path==='/company-report'&&data.driver_id&&data.start&&data.end?key+':fuel:'+data.driver_id+':'+data.start+':'+data.end:null;}
- function fuelFields(){return fields().filter(el=>el.name.startsWith('omit_fuel_')&&el.type==='checkbox');}
+ function fuelFields(){return fields().filter(el=>(el.name.startsWith('omit_fuel_')||el.name.startsWith('omit_load_'))&&el.type==='checkbox');}
  const renderedValues=values(),loadedFuelKey=fuelKey(renderedValues);
  function queryFor(data){const params=new URLSearchParams();Object.entries(data).forEach(([name,value])=>{if(name.startsWith('empty_miles_'))return;if(value===true)params.set(name,'1');else if(value!==''&&typeof value==='string')params.set(name,value);});return params.toString();}
  function save(){if(clearing)return;try{const data=values();localStorage.setItem(key,JSON.stringify({values:data,query:queryFor(data)}));if(loadedFuelKey&&fuelKey(data)===loadedFuelKey&&fuelFields().length)localStorage.setItem(loadedFuelKey,JSON.stringify(fuelFields().filter(el=>el.checked).map(el=>el.name)));}catch(e){}}

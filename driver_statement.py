@@ -141,10 +141,12 @@ def register_statements(app, query, query_one, execute, page, esc, postgres, tri
                         load_id=int(key[len(prefix):])
                     except ValueError:
                         raise ValueError('Invalid trip in the mileage form. Reload the trip list.')
-                    if request.path.startswith('/driver-loads') and request.values.get(f'omit_load_{load_id}')=='1':continue
+                    if request.path.startswith(('/driver-loads','/company-report')) and request.values.get(f'omit_load_{load_id}')=='1':continue
                     if load_id not in valid_ids:
                         raise ValueError('The mileage form includes a trip outside this driver and date range. Reload the trip list.')
         for row in loads:
+            if request.path.startswith(('/driver-loads','/company-report')) and request.values.get(f"omit_load_{row['id']}")=='1':
+                continue
             empty_key=f"empty_miles_{row['id']}"
             if empty_key not in request.form:
                 continue

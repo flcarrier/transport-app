@@ -46,6 +46,13 @@ def register_company_report(app,query,query_one,page,esc,controls,statement_data
 
     def context():
         driver,start,end,loads,info,trips,adjustments=statement_data()
+        all_loads,all_trips=loads,trips
+        excluded_loads=[row for row in all_loads if request.values.get(f"omit_load_{row['id']}")=='1']
+        included=[(load,trip) for load,trip in zip(all_loads,all_trips)
+                  if request.values.get(f"omit_load_{load['id']}")!='1']
+        loads=[load for load,trip in included]
+        trips=[trip for load,trip in included]
+        info['trucks']=', '.join(sorted({row['truck_unit'] for row in loads if row['truck_unit']}))
         fuel=[dict(r) for r in query('''SELECT f.* FROM fuel_transactions f
             WHERE NOT EXISTS (SELECT 1 FROM fuel_receipts r WHERE r.transaction_id=f.id AND r.is_discarded=1) AND (f.driver_id=? OR (f.driver_id IS NULL AND f.card=? AND f.card!=''))
               AND f.purchased_on<=? AND (f.purchased_on>=? OR NOT EXISTS
@@ -55,6 +62,9 @@ def register_company_report(app,query,query_one,page,esc,controls,statement_data
         excluded=[row for row in all_fuel if request.values.get('omit_fuel_'+row['id'])=='1']
         fuel=[row for row in all_fuel if request.values.get('omit_fuel_'+row['id'])!='1']
         company=company_totals(loads,fuel,start)
+        company['all_loads']=all_loads
+        company['all_trips']=all_trips
+        company['excluded_loads']=excluded_loads
         company['all_fuel']=all_fuel
         company['excluded_fuel']=excluded
         pay=calculate(trips,info['pay_rate'],adjustments)
@@ -65,6 +75,9 @@ def register_company_report(app,query,query_one,page,esc,controls,statement_data
         info['company_report']=company
         if driver['is_deleted']:
             info['notes']='Historical report for a deleted driver profile. Fuel saved to a current driver profile is not included. Select the current driver profile for current receipts.'
+        if excluded_loads:
+            note=f"Excluded from this company report only: {len(excluded_loads)} load(s). Their confirmation amounts, miles and mileage pay are not included. Saved loads are unchanged. Fuel and report adjustments use their own selections."
+            info['notes']=' '.join(filter(None,[info.get('notes',''),note]))
         if excluded:
             excluded_cost=Decimal(sum(row['cents'] for row in excluded))/100
             note=f"Excluded from this company report only: {len(excluded)} fuel entry(s), ${excluded_cost:,.2f}. Their gallons and costs are not included; saved receipts and fuel history are retained."
@@ -116,12 +129,15 @@ def register_company_report(app,query,query_one,page,esc,controls,statement_data
               <tr><th>Gallons difference (used minus allowance)</th><td id='fuel-gallon-difference' style='color:{company['fuel_difference_color']};font-weight:bold;'>{difference_text} gallons</td></tr></table>
               <p>Difference = fuel gallons in this report - (total paid miles / 6). Report fuel includes earlier unreported purchases. Gallons are recorded purchases, not a tank measurement. Negative is red; positive is green; zero is neutral.</p>"""
             miles=''
-            for load,trip in zip(loads,pay['items']):
+            all_pay=calculate(company['all_trips'],info['pay_rate'],[])
+            for load,trip in zip(company['all_loads'],all_pay['items']):
+                omitted=request.args.get(f"omit_load_{load['id']}")=='1'
+                checkbox=f"<label><input form='company-report-form' type='checkbox' style='width:auto;' name='omit_load_{load['id']}' value='1' {'checked' if omitted else ''}> Exclude from this report</label>"
                 fmt=lambda x:f'{x:,.2f}' if x is not None else 'Not set'
-                miles+=f"""<tr><td>{esc(load['load_no'])}</td><td>{esc(trip['date'])}</td><td>{esc(trip['route'])}</td>
+                miles+=f"""<tr><td>{checkbox}<strong>{'Excluded' if omitted else 'Included'}</strong></td><td>{esc(load['load_no'])}</td><td>{esc(trip['date'])}</td><td>{esc(trip['route'])}</td>
                   <td>{fmt(trip['loaded'])}</td><td><input form='company-report-form' name='empty_miles_{load['id']}'
                   aria-label='Empty miles for load {load['id']}' type='number' min='0' step='0.01' value='{esc(load['empty_miles'] or '0')}'></td>
-                  <td>{fmt(trip['total_miles'])}</td><td>{money(trip['pay'])}</td></tr>"""
+                  <td>{fmt(trip['total_miles'])}</td><td>{'Excluded' if omitted else money(trip['pay'])}</td></tr>"""
             customers={r['id']:r['name'] for r in query('SELECT id,name FROM customers')}
             detail=''.join('<tr>'+''.join(f'<td>{esc(load[key])}</td>' for key in
                 ['load_no','customer_name','origin','origin_zip','optional_stop_1','optional_stop_1_zip','optional_stop_2','optional_stop_2_zip','destination','destination_zip'])+
@@ -139,7 +155,10 @@ def register_company_report(app,query,query_one,page,esc,controls,statement_data
               <p>Fuel totals include {money(company['earlier_cost'])} and {company['earlier_gallons']:,.3f} gallons of earlier unreported fuel.
               Fuel is shown separately and does not reduce the driver check amount.</p>
               <p>Company balance = total confirmation amounts − driver check amount − total fuel cost. The driver check already includes credits and deductions, so those adjustments are not counted twice. Other company expenses are not recorded in this report.</p>
-              <h2>Paid Miles for This Report</h2><div style='overflow:auto;'><table><tr><th>Trip #</th><th>Date</th><th>Route</th><th>Loaded miles</th><th>Empty miles</th><th>Total miles</th><th>Driver pay</th></tr>{miles or '<tr><td colspan="7">No trips in the selected date range.</td></tr>'}</table></div>
+              <h2>Paid Miles for This Report</h2>
+              <p>Check Exclude from this report beside a load, then click Apply Load Selection to recalculate confirmation amounts, miles, driver pay and company balance. Uncheck it to include it again. These choices also apply to the PDF and stay when you switch tabs. {len(loads)} load(s) included; {len(company['excluded_loads'])} load(s) excluded. Fuel purchases and credits / deductions are selected separately.</p>
+              <button form='company-report-form' formaction='/company-report' formmethod='get'>Apply Load Selection</button>
+              <div style='overflow:auto;'><table><tr><th>Report selection</th><th>Trip #</th><th>Pickup date</th><th>Route</th><th>Loaded miles</th><th>Empty miles</th><th>Total miles</th><th>Driver pay</th></tr>{miles or '<tr><td colspan="8">No trips in the selected date range.</td></tr>'}</table></div>
               <h2>Trip Details / Confirmation Amounts</h2><div style='overflow:auto;'><table><tr><th>Load #</th><th>Customer</th><th>Origin</th><th>Origin ZIP</th><th>Stop 1</th><th>Stop 1 ZIP</th><th>Stop 2</th><th>Stop 2 ZIP</th><th>Destination</th><th>Destination ZIP</th><th>Confirmation amount</th><th>Status</th></tr>{detail}</table></div>
               <h2>Fuel Purchases</h2><p>{company['receipt_count']} approved scanned receipt(s) in selected dates: {company['receipt_gallons']:,.3f} gallons / {money(company['receipt_cost'])}.</p><p>Gallons and costs come from saved receipts/imports. Within-date purchases are shown even if already included in a fuel report. Older purchases are included only when no prior report covers them.</p>
               <p>Check Exclude from this report beside any fuel purchase that does not belong, then click Apply Fuel Selection to recalculate. Uncheck it to include it again. Receipts stay saved; these choices also apply to the PDF and stay when you switch tabs. {len(company['excluded_fuel'])} entry(s) excluded.</p>
@@ -166,6 +185,7 @@ def register_company_report(app,query,query_one,page,esc,controls,statement_data
         except (ValueError,TypeError) as exc:
             return error(str(exc))
         params=dict(driver_id=driver['id'],start=start,end=end)
+        params.update({f"omit_load_{row['id']}":'1' for row in company['excluded_loads']})
         params.update({'omit_fuel_'+row['id']:'1' for row in company['excluded_fuel']})
         return redirect('/company-report?'+urlencode(params))
 
