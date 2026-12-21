@@ -68,10 +68,15 @@ def statement_status(value):
     return original or 'Not provided'
 
 
+def is_resolved(row):
+    return row['result'] in ('Matched','Excluded')
+
+
 def reconcile(entries,receipts,mapping,reviews):
     receipts={r['id']:dict(r) for r in receipts}
     excluded_ids={r['id'] for r in entries if not is_posted(r)}
-    used={r['transaction_id']:r['entry_id'] for r in reviews if r['decision']=='matched' and r['transaction_id'] and r['entry_id'] not in excluded_ids}
+    used_reviews={r['transaction_id']:r for r in reviews if r['decision']=='matched' and r['transaction_id'] and r['entry_id'] not in excluded_ids}
+    used={txid:r['entry_id'] for txid,r in used_reviews.items()}
     reviewed={r['entry_id']:r for r in reviews}
     by_driver={};by_exact={}
     for tx in receipts.values():
@@ -98,12 +103,14 @@ def reconcile(entries,receipts,mapping,reviews):
                 if gap<=3 and (tx['cents']==row['debit_cents'] or same_station):
                     available=tx['id'] not in used or used[tx['id']]==row['id']
                     exact=gap==0 and tx['cents']==row['debit_cents'] and same_station
-                    candidates.append(dict(tx,available=available,exact=exact,gap=gap))
+                    candidates.append(dict(tx,available=available,exact=exact,gap=gap,
+                                           matched_elsewhere=used_reviews.get(tx['id']) if not available else None))
             candidates.sort(key=lambda r:(not r['exact'],not r['available'],r['gap'],abs(r['cents']-row['debit_cents']),r['id']))
             own_candidates=bool(candidates)
             for tx in by_exact.get((row['date'],row['debit_cents'],station_family(row['description'])),[]):
                 if tx['driver_id']!=driver:
-                    candidates.append(dict(tx,available=False,exact=False,gap=0,wrong_driver=True))
+                    candidates.append(dict(tx,available=False,exact=False,gap=0,wrong_driver=True,
+                                           matched_elsewhere=used_reviews.get(tx['id'])))
             row['candidates']=candidates[:8]
             exact=[t for t in candidates if t['exact'] and t['available']]
             competing=charge_counts[(driver,row['date'],row['debit_cents'])]-1
@@ -130,12 +137,28 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
     def run(conn,sql,args=()):
         cur=conn.cursor();cur.execute(normalize_sql(sql) if postgres else sql,args);return cur
     def fail(message,code=400):return page(f"<div class='card'><h1>Card Statement Reconciliation</h1><p role='alert'>{esc(message)}</p><a href='/fuel/reconciliation'>Back to statements</a></div>"),code
-    def rows_for(batch):
+    def load_reviews():
+        return [dict(r) for r in query('''SELECT r.*,e.batch_id AS match_batch,e.line_no AS match_line,
+            e.member_name AS match_member,e.purchased_on AS match_date,e.debit_cents AS match_cents,
+            e.description AS match_description,b.original_name AS match_statement,
+            (SELECT COUNT(*) FROM card_statement_entries p WHERE p.batch_id=e.batch_id AND p.line_no<e.line_no
+                AND lower(trim(p.status)) IN ('cleared','posted','settled')) AS match_position
+            FROM card_statement_reviews r JOIN card_statement_entries e ON e.id=r.entry_id
+            JOIN card_statement_batches b ON b.id=e.batch_id
+            WHERE lower(trim(e.status)) IN ('cleared','posted','settled')''')]
+    def entry_url(batch,entry):
+        charge=query_one('SELECT line_no FROM card_statement_entries WHERE batch_id=? AND id=?',(batch,entry))
+        if not charge:return None
+        position=query_one("SELECT COUNT(*) n FROM card_statement_entries WHERE batch_id=? AND line_no<? AND lower(trim(status)) IN ('cleared','posted','settled')",(batch,charge['line_no']))['n']
+        return f'/fuel/reconciliation/{batch}?page={position//50+1}#entry-{entry}'
+    def match_url(review):
+        return f"/fuel/reconciliation/{review['match_batch']}?page={review['match_position']//50+1}#entry-{review['entry_id']}"
+    def rows_for(batch,reviews=None):
         entries=[dict(r,id=r['id'],date=r['purchased_on'],member=r['member_name'],fuel=r['is_fuel']) for r in query('SELECT * FROM card_statement_entries WHERE batch_id=? ORDER BY line_no',(batch,))]
         receipts=[dict(r) for r in query('''SELECT f.*,d.name AS driver_name FROM fuel_transactions f LEFT JOIN drivers d ON d.id=f.driver_id
             JOIN fuel_receipts r ON r.id=f.receipt_id AND r.transaction_id=f.id AND r.is_discarded=0 WHERE f.receipt_id IS NOT NULL''')]
         mapping={r['member_key']:r['driver_id'] for r in query('SELECT * FROM card_statement_members')}
-        reviews=[dict(r) for r in query("SELECT r.* FROM card_statement_reviews r JOIN card_statement_entries e ON e.id=r.entry_id WHERE lower(trim(e.status)) IN ('cleared','posted','settled')")]
+        if reviews is None:reviews=load_reviews()
         return reconcile(entries,receipts,mapping,reviews)
     @app.get('/fuel/reconciliation')
     def statement_home():
@@ -225,15 +248,29 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
         if not charge:return fail('Statement entry not found.',404)
         action=request.form.get('action');note=request.form.get('note','').strip()[:1000]
         try:
+            return_batch=request.form.get('return_batch',batch)
+            return_entry=request.form.get('return_entry',entry)
+            destination=entry_url(return_batch,return_entry)
+            if not destination:raise ValueError('The return statement entry no longer exists. Reload the statement.')
             with closing(db()) as conn:
                 try:
                     if not postgres:conn.execute('BEGIN IMMEDIATE')
                     # Lock a charge while changing its reconciliation, and a receipt before using it.
                     current=run(conn,'SELECT * FROM card_statement_entries WHERE id=?'+(' FOR UPDATE' if postgres else ''),(entry,)).fetchone()
-                    if not is_posted(current) and action!='reset':raise ValueError('Pending or unposted charges are excluded. Upload a statement showing the charge cleared, posted or settled before reconciling it.')
+                    if not is_posted(current) and action not in ('reset','unmatch'):raise ValueError('Pending or unposted charges are excluded. Upload a statement showing the charge cleared, posted or settled before reconciling it.')
+                    released=None
                     if action=='fuel':
                         run(conn,'UPDATE card_statement_entries SET is_fuel=1 WHERE id=?',(entry,))
                     elif action=='reset':run(conn,'DELETE FROM card_statement_reviews WHERE entry_id=?',(entry,))
+                    elif action=='unmatch':
+                        previous=run(conn,'SELECT * FROM card_statement_reviews WHERE entry_id=?'+(' FOR UPDATE' if postgres else ''),(entry,)).fetchone()
+                        expected=request.form.get('expected_transaction_id','')
+                        fingerprint=request.form.get('expected_fingerprint','')
+                        reviewed_at=request.form.get('expected_reviewed_at','')
+                        if not expected or not reviewed_at or not previous or previous['decision']!='matched' or previous['transaction_id']!=expected or (previous['fingerprint'] or '')!=fingerprint or previous['reviewed_at']!=reviewed_at:
+                            raise ValueError('This match changed after you opened the page. Reload the statement and review the current match before unmatching it.')
+                        released=dict(previous)
+                        run(conn,"UPDATE card_statement_reviews SET decision='unmatched',transaction_id=NULL,fingerprint=NULL,note=?,reviewed_at=? WHERE entry_id=?",(note,datetime.now().isoformat(),entry))
                     elif action in ('matched','ignored'):
                         txid=None;fingerprint=None
                         if action=='ignored':
@@ -260,10 +297,12 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
                             ON CONFLICT(entry_id) DO UPDATE SET decision=excluded.decision,transaction_id=excluded.transaction_id,fingerprint=excluded.fingerprint,note=excluded.note,reviewed_at=excluded.reviewed_at''',
                             (entry,action,txid,fingerprint,note,datetime.now().isoformat()))
                     else:raise ValueError('Choose a reconciliation action.')
-                    run(conn,'INSERT INTO card_statement_events(id,batch_id,entry_id,action,details_json,created_at) VALUES (?,?,?,?,?,?)',(uuid.uuid4().hex,batch,entry,action,json.dumps(dict(note=note,receipt=request.form.get('transaction_id',''))),datetime.now().isoformat()))
+                    details=dict(note=note,receipt=request.form.get('transaction_id',''))
+                    if released:details.update(receipt=released['transaction_id'],previous_review=released,requested_from=dict(batch=return_batch,entry=return_entry))
+                    run(conn,'INSERT INTO card_statement_events(id,batch_id,entry_id,action,details_json,created_at) VALUES (?,?,?,?,?,?)',(uuid.uuid4().hex,batch,entry,action,json.dumps(details),datetime.now().isoformat()))
                     conn.commit()
                 except Exception:conn.rollback();raise
-            return redirect('/fuel/reconciliation/'+batch+'#entry-'+entry)
+            return redirect(destination)
         except ValueError as exc:return fail(str(exc))
         except Exception:app.logger.exception('Reconciliation failed');return fail('The match could not be saved. Refresh and review whether the receipt was already used.',409)
     @app.get('/fuel/reconciliation/<batch>/missing.csv')
@@ -280,10 +319,27 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
     def statement_view(batch):
         record=query_one('SELECT * FROM card_statement_batches WHERE id=?',(batch,))
         if not record:return fail('Statement not found.',404)
-        rows=rows_for(batch);drivers=query('SELECT id,name,is_deleted FROM drivers ORDER BY name');names={d['id']:d['name'] for d in drivers}
+        reviews=load_reviews();rows=rows_for(batch,reviews)
+        drivers=query('SELECT id,name,is_deleted FROM drivers ORDER BY name');names={d['id']:d['name'] for d in drivers}
         mapping={r['member_key']:r['driver_id'] for r in query('SELECT * FROM card_statement_members')}
+        used_matches={r['transaction_id']:r for r in reviews if r['decision']=='matched' and r['transaction_id']}
+        entry_reviews={r['entry_id']:r for r in reviews}
+        def owner_label(review):
+            return names.get(mapping.get(member_key(review['match_member'])),'Unassigned driver')+' / '+review['match_member']
+        def unmatch_form(review,return_entry):
+            return f"""<form method='post' action='/fuel/reconciliation/{esc(review['match_batch'])}/entries/{esc(review['entry_id'])}/review'>
+              <input type='hidden' name='action' value='unmatch'>
+              <input type='hidden' name='expected_transaction_id' value='{esc(review['transaction_id'])}'>
+              <input type='hidden' name='expected_fingerprint' value='{esc(review['fingerprint'] or '')}'>
+              <input type='hidden' name='expected_reviewed_at' value='{esc(review['reviewed_at'])}'>
+              <input type='hidden' name='return_batch' value='{esc(batch)}'>
+              <input type='hidden' name='return_entry' value='{esc(return_entry)}'>
+              <button>Unmatch Receipt</button></form>"""
         excluded=[r for r in rows if not is_posted(r)]
         rows=[r for r in rows if is_posted(r)]
+        remaining=sum(not is_resolved(r) for r in rows)
+        heading_color='#b91c1c' if remaining else '#15803d'
+        progress=f'{remaining} entry(s) need attention.' if remaining else 'All posted entries are resolved.'
         members=sorted({r['member'] for r in rows});assignment=''
         for n,member in enumerate(members):
             options="<option value=''>Unassigned - choose driver</option>"+''.join(f"<option value='{d['id']}' {'selected' if mapping.get(member_key(member))==d['id'] else ''}>{esc(d['name'])}</option>" for d in drivers if not d['is_deleted'])
@@ -308,22 +364,44 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
         cards=''
         for row in visible:
             candidates=''
+            blocked={}
             for tx in row['candidates']:
-                extra=('Different driver: '+str(tx.get('driver_name') or tx['driver_id'])) if tx.get('wrong_driver') else 'Already matched elsewhere' if not tx['available'] else 'Same date/amount/station' if tx['exact'] else 'Check date or amount/station'
-                candidates+=f"<option value='{esc(tx['id'])}' {'disabled' if not tx['available'] else ''}>{esc(tx['purchased_on'])} | ${tx['cents']/100:,.2f} | {esc(tx['merchant'])} | {extra}</option>"
+                extra=('Different driver: '+str(tx.get('driver_name') or tx['driver_id'])) if tx.get('wrong_driver') else 'Same date/amount/station' if tx['exact'] else 'Check date or amount/station'
+                owner=tx.get('matched_elsewhere')
+                if owner:
+                    extra+=' | Already matched elsewhere: '+owner_label(owner)
+                    blocked[tx['id']]=(tx,owner)
+                candidates+=f"<option value='{esc(tx['id'])}' {'disabled' if not tx['available'] else ''}>{esc(tx['purchased_on'])} | ${tx['cents']/100:,.2f} | {esc(tx['merchant'])} | {esc(extra)}</option>"
             # An explicit selector also permits a late or differently labeled receipt outside the suggestion window.
             all_receipts=sorted(by_driver.get(row['driver_id'],[]),key=lambda tx:abs((datetime.fromisoformat(tx['purchased_on'])-datetime.fromisoformat(row['date'])).days))[:100]
             offered={t['id'] for t in row['candidates']}
             for tx in all_receipts:
-                if tx['id'] not in offered:candidates+=f"<option value='{esc(tx['id'])}'>{esc(tx['purchased_on'])} | ${tx['cents']/100:,.2f} | {esc(tx['merchant'])} | Manual review</option>"
+                if tx['id'] not in offered:
+                    owner=used_matches.get(tx['id'])
+                    occupied=owner and owner['entry_id']!=row['id']
+                    extra='Already matched elsewhere: '+owner_label(owner) if occupied else 'Manual review'
+                    if occupied:blocked[tx['id']]=(tx,owner)
+                    candidates+=f"<option value='{esc(tx['id'])}' {'disabled' if occupied else ''}>{esc(tx['purchased_on'])} | ${tx['cents']/100:,.2f} | {esc(tx['merchant'])} | {esc(extra)}</option>"
             links=' '.join(f"<a href='/fuel/receipts/{esc(tx['receipt_id'])}' target='_blank' rel='noopener'>View {esc(tx['purchased_on'])} receipt (${tx['cents']/100:,.2f})</a>" for tx in row['candidates'])
             if row['receipt']:links+=f" <a href='/fuel/receipts/{esc(row['receipt']['receipt_id'])}'>View linked receipt</a>"
-            color='#b91c1c' if row['result']=='Missing receipt' else '#15803d' if row['result']=='Matched' else '#222'
+            conflicts=''
+            for tx,owner in blocked.values():
+                conflicts+=f"""<section><h4>Receipt: {esc(tx['purchased_on'])} · ${tx['cents']/100:,.2f} · {esc(tx['merchant'])}</h4>
+                  <p>Already matched to <strong>{esc(owner_label(owner))}</strong>.</p>
+                  <p>Statement: {esc(owner['match_statement'])} · CSV line {owner['match_line']}<br>
+                  Charge: {esc(owner['match_date'])} · ${owner['match_cents']/100:,.2f} · {esc(owner['match_description'])}</p>
+                  <p><a href='{esc(match_url(owner))}'>Open existing match</a></p>{unmatch_form(owner,row['id'])}</section>"""
+            if conflicts:conflicts=f"<details><summary>Receipts already matched elsewhere ({len(blocked)}) — view details or unmatch</summary><p>Unmatching releases the receipt and returns the original charge to review. Confirm a new match separately.</p>{conflicts}</details>"
+            own_review=entry_reviews.get(row['id'])
+            unmatch=unmatch_form(own_review,row['id']) if own_review and own_review['decision']=='matched' and own_review['transaction_id'] else ''
+            resolved=is_resolved(row)
+            color='#15803d' if resolved else '#b91c1c'
+            state='Resolved' if resolved else 'Needs attention'
             amount=row['debit_cents'] or -row['credit_cents']
-            cards+=f"""<article class='card' id='entry-{row['id']}' data-reconcile-entry>
-              <h3>{row['date']} - ${amount/100:,.2f} - {esc(row['description'])}</h3>
+            cards+=f"""<article class='card' id='entry-{row['id']}' data-reconcile-entry data-reconcile-result='{esc(row['result'])}'>
+              <h3 style='color:{color};'>{row['date']} - ${amount/100:,.2f} - {esc(row['description'])}</h3>
               <p>{esc(row['member'])} → {esc(names.get(row['driver_id'],'Unassigned driver'))} · Statement: {esc(statement_status(row['status']))}</p>
-              <p style='color:{color};font-weight:bold;'>{esc(row['result'])}</p><p>{esc(row['note'])}</p><p>{links}</p>
+              <p style='color:{color};font-weight:bold;'>{state}: {esc(row['result'])}</p><p>{esc(row['note'])}</p><p>{links}</p>{unmatch}{conflicts}
               <form method='post' action='/fuel/reconciliation/{batch}/entries/{row['id']}/review'>
               <label>Approved receipt<select name='transaction_id'><option value=''>Choose a receipt to confirm</option>{candidates}</select></label>
               <label>Review note / exclusion reason<input name='note' maxlength='1000'></label>
@@ -331,7 +409,9 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
               <button name='action' value='matched'>Confirm Receipt Match</button>
               <button name='action' value='ignored'>Exclude with Reason</button>
               <button name='action' value='fuel'>Treat as Fuel</button><button name='action' value='reset'>Reset Review</button></form></article>"""
-        return page(f"""<div class='card'><h1>Statement Reconciliation</h1><p>{esc(record['original_name'])} · {len(rows)} cleared / posted / settled transactions</p>
+        return page(f"""<div class='card'><h1 style='color:{heading_color};'>Statement Reconciliation</h1><p>{esc(record['original_name'])} · {len(rows)} cleared / posted / settled transactions</p>
+          <p style='color:{heading_color};font-weight:bold;'>{progress}</p>
+          <p>Green means matched or excluded with a reason. Red means confirmation or review is still needed, including credits / payments that need classification.</p>
           <p><a href='/fuel/reconciliation/{batch}/statement' target='_blank' rel='noopener'>Open Uploaded Statement</a></p>
           <p>Pending and other unposted statement charges are excluded from matching, duplicate checks and missing-receipt reports.</p>
           <details><summary>Excluded pending / unposted charges ({len(excluded)})</summary><ul>{excluded_html or '<li>None.</li>'}</ul></details>
@@ -342,4 +422,4 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
           <a href='/fuel/reconciliation/{batch}/missing.csv'>Download Missing Receipt List</a> · <a href='/fuel/receipts'>Upload Fuel Receipts</a> · <a href='/fuel/reconciliation'>All Statements</a>
           <h2>Review Entries</h2>{paging}<label>Show entries on this page<select id='reconciliation-filter'><option value=''>All entries</option>{''.join(f"<option value='{esc(label)}'>{esc(label)}</option>" for label in sorted(counts))}</select></label></div>
           <div style='display:grid;gap:14px;'>{cards}</div>
-          <script>document.getElementById('reconciliation-filter').addEventListener('change',event=>{{document.querySelectorAll('[data-reconcile-entry]').forEach(row=>row.hidden=!!event.target.value&&!row.innerText.includes(event.target.value));}});</script>""")
+          <script>document.getElementById('reconciliation-filter').addEventListener('change',event=>{{document.querySelectorAll('[data-reconcile-entry]').forEach(row=>row.hidden=!!event.target.value&&row.dataset.reconcileResult!==event.target.value);}});</script>""")
