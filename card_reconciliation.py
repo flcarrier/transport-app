@@ -10,6 +10,7 @@ from contextlib import closing
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from io import StringIO
+from urllib.parse import urlencode
 from flask import request, redirect, send_file, session, g
 from io import BytesIO
 
@@ -178,6 +179,22 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
         mapping={r['member_key']:r['driver_id'] for r in query('SELECT * FROM card_statement_members')}
         if reviews is None:reviews=load_reviews()
         return reconcile(entries,receipts,mapping,reviews)
+    def statement_contents(batch):
+        source=query_one('SELECT original_base64 FROM card_statement_sources WHERE batch_id=?',(batch,))
+        if source:
+            data=base64.b64decode(source['original_base64'])
+            try:text=data.decode('utf-8-sig')
+            except UnicodeDecodeError:text=data.decode('cp1252')
+            reader=csv.reader(StringIO(text,newline=''));columns=next(reader,[])
+            # DictReader skips empty lines before the import assigns its entry numbers.
+            records=[(line,row) for line,row in enumerate((row for row in reader if row),2) if any(row)]
+            return columns,records,data
+        columns=['Date','Description','Debit','Credit','Member Name','Status']
+        records=[(r['line_no'],[r['purchased_on'],r['description'],f"{r['debit_cents']/100:.2f}" if r['debit_cents'] else '',f"{r['credit_cents']/100:.2f}" if r['credit_cents'] else '',r['member_name'],r['status']]) for r in query('SELECT * FROM card_statement_entries WHERE batch_id=? ORDER BY line_no',(batch,))]
+        return columns,records,None
+    def comparison_url(batch,entry,transaction=None):
+        url=f'/fuel/reconciliation/{batch}/entries/{entry}/compare'
+        return url+'?'+urlencode(dict(transaction_id=transaction)) if transaction else url
     @app.get('/fuel/reconciliation')
     def statement_home():
         saved=saved_view()
@@ -215,20 +232,12 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
     def open_statement(batch):
         record=query_one('SELECT * FROM card_statement_batches WHERE id=?',(batch,))
         if not record:return fail('Statement not found.',404)
-        source=query_one('SELECT original_base64 FROM card_statement_sources WHERE batch_id=?',(batch,))
-        if source:
-            data=base64.b64decode(source['original_base64'])
+        columns,records,data=statement_contents(batch)
+        if data is not None:
             if request.args.get('download')=='1':
                 return send_file(BytesIO(data),mimetype='text/csv',as_attachment=True,download_name=record['original_name'].replace('\\','/').split('/')[-1])
-            try:text=data.decode('utf-8-sig')
-            except UnicodeDecodeError:text=data.decode('cp1252')
-            reader=csv.reader(StringIO(text,newline=''));columns=next(reader,[])
-            # DictReader skips empty lines before the import assigns its entry numbers.
-            records=[(line,row) for line,row in enumerate((row for row in reader if row),2) if any(row)]
             notice=f"<p><a href='?download=1'>Download Original CSV</a></p>"
         else:
-            columns=['Date','Description','Debit','Credit','Member Name','Status']
-            records=[(r['line_no'],[r['purchased_on'],r['description'],f"{r['debit_cents']/100:.2f}" if r['debit_cents'] else '',f"{r['credit_cents']/100:.2f}" if r['credit_cents'] else '',r['member_name'],r['status']]) for r in query('SELECT * FROM card_statement_entries WHERE batch_id=? ORDER BY line_no',(batch,))]
             notice='<p>The original file was not retained for this older upload. These are its imported entries. Upload the same CSV again to enable downloading the original; existing reconciliation decisions will be kept.</p>'
         status_column=next((n for n,value in enumerate(columns) if value.strip().casefold()=='status'),None)
         if status_column is not None:
@@ -243,6 +252,69 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
           <p id='statement-count'>{len(records)} entries shown. Includes payments, credits and any pending entries as uploaded.</p>
           <div style='overflow:auto;'><table><thead><tr>{header}</tr></thead><tbody>{rows}</tbody></table></div></div>
           <script>document.getElementById('statement-search').addEventListener('input',event=>{{const term=event.target.value.toLowerCase().trim();let count=0;document.querySelectorAll('[data-statement-row]').forEach(row=>{{row.hidden=!!term&&!row.innerText.toLowerCase().includes(term);if(!row.hidden)count++;}});document.getElementById('statement-count').textContent=count+' entries shown';}});</script>""")
+
+    @app.get('/fuel/reconciliation/<batch>/entries/<entry>/compare')
+    def compare_receipt_statement(batch,entry):
+        record=query_one('SELECT * FROM card_statement_batches WHERE id=?',(batch,))
+        charge=query_one('SELECT * FROM card_statement_entries WHERE id=? AND batch_id=?',(entry,batch))
+        if not record or not charge:return fail('Statement entry not found.',404)
+        review=query_one('SELECT * FROM card_statement_reviews WHERE entry_id=?',(entry,))
+        selected=request.args.get('transaction_id','') or (review['transaction_id'] if review and review['decision']=='matched' else '')
+        approved=[dict(r) for r in query('''SELECT f.*,d.name AS driver_name FROM fuel_transactions f
+            JOIN fuel_receipts r ON r.id=f.receipt_id AND r.transaction_id=f.id AND r.is_discarded=0
+            LEFT JOIN drivers d ON d.id=f.driver_id WHERE f.receipt_id IS NOT NULL''')]
+        receipt=next((r for r in approved if r['id']==selected),None)
+        if selected and not receipt:return fail('Approved receipt not found. It may have been changed or deleted. Return to the entry and select a saved approved receipt.',404)
+        assignment=query_one('SELECT m.driver_id,d.name FROM card_statement_members m LEFT JOIN drivers d ON d.id=m.driver_id WHERE m.member_key=?',(member_key(charge['member_name']),))
+        driver_id=assignment['driver_id'] if assignment else None
+        driver_name=assignment['name'] if assignment and assignment['name'] else 'Unassigned driver'
+        choices=[r for r in approved if not driver_id or r['driver_id']==driver_id or r['id']==selected]
+        choices.sort(key=lambda r:(abs((datetime.fromisoformat(r['purchased_on'])-datetime.fromisoformat(charge['purchased_on'])).days),r['id']))
+        options="<option value=''>Choose an approved receipt</option>"+''.join(f"<option value='{esc(r['id'])}' {'selected' if r['id']==selected else ''}>{esc(r['driver_name'] or 'Unassigned driver')} | {esc(r['purchased_on'])} | ${r['cents']/100:,.2f} | {esc(r['merchant'])}</option>" for r in choices)
+        columns,records,original=statement_contents(batch)
+        source_row=next((row for line,row in records if line==charge['line_no']),None)
+        if source_row is None:return fail('This entry could not be located in the uploaded statement.',409)
+        statement_fields=''
+        for n in range(max(len(columns),len(source_row))):
+            label=columns[n] if n<len(columns) and columns[n] else f'Column {n+1}'
+            value=source_row[n] if n<len(source_row) else ''
+            if label.strip().casefold()=='status':value=statement_status(value)
+            statement_fields+=f'<tr><th>{esc(label)}</th><td>{esc(value)}</td></tr>'
+        preview="<p>Choose an approved receipt above to display it beside this statement entry.</p>"
+        receipt_details='';warning=''
+        if receipt:
+            saved=query_one('SELECT images_json,original_name FROM fuel_receipts WHERE id=?',(receipt['receipt_id'],))
+            if not saved:return fail('Receipt not found. Refresh the reconciliation entry.',404)
+            images=json.loads(saved['images_json'])
+            preview=''.join(f"<p>Receipt page {n+1} of {len(images)}</p><img class='compare-receipt-page' src='/fuel/receipts/{esc(receipt['receipt_id'])}/image/{n}' alt='Receipt page {n+1}'>" for n in range(len(images)))
+            receipt_details=f"""<p>{esc(saved['original_name'])}</p><table><tr><th>Driver</th><td>{esc(receipt['driver_name'] or 'Unassigned driver')}</td></tr>
+              <tr><th>Purchase date</th><td>{esc(receipt['purchased_on'])}</td></tr><tr><th>Station / location</th><td>{esc(receipt['merchant'])}<br>{esc(receipt['location'])}</td></tr>
+              <tr><th>Receipt total</th><td>${receipt['cents']/100:,.2f}</td></tr><tr><th>Gallons</th><td>{esc(receipt['gallons'])}</td></tr></table>
+              <p><a href='/fuel/receipts/{esc(receipt['receipt_id'])}' target='_blank' rel='noopener'>Open Receipt Details</a> · <a href='/fuel/receipts/{esc(receipt['receipt_id'])}/original'>Download Original Receipt</a></p>"""
+            if driver_id and receipt['driver_id']!=driver_id:warning="<p role='alert' style='color:#b91c1c;font-weight:bold;'>The receipt driver differs from the assigned statement driver. Review the assignment before matching.</p>"
+        saved=saved_view()
+        back=(f"/fuel/reconciliation/{batch}?unresolved={int(saved['unresolved'])}&page={saved['page']}#entry-{entry}" if saved.get('batch')==batch else entry_url(batch,entry))
+        legacy="<p>The original upload was not retained; these are the saved imported statement fields.</p>" if original is None else ''
+        return page(f"""<style>
+          .receipt-statement-compare{{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:start;}}
+          .compare-pane{{min-width:0;overflow-wrap:anywhere;}}.compare-pane table{{table-layout:fixed;}}.compare-pane th{{width:34%;}}
+          .comparison-picker{{display:flex;gap:12px;align-items:end;flex-wrap:wrap;}}.comparison-picker label{{flex:1;min-width:220px;}}.comparison-picker button{{width:auto;}}
+          .compare-images{{overflow:auto;max-height:78vh;border:1px solid #ddd;background:#f1f3f5;padding:8px;}}
+          .compare-receipt-page{{display:block;width:100%;max-width:none;height:auto;margin-bottom:12px;}}
+          .compare-zoom{{display:flex;gap:8px;align-items:center;flex-wrap:wrap;}}.compare-zoom button{{width:auto;}}
+          .compare-statement-table{{border:2px solid #d97706;}}.compare-statement-table td{{background:#fff3bf;}}
+          @media(max-width:800px){{.receipt-statement-compare{{grid-template-columns:minmax(0,1fr);}}}}
+          </style><div class='card'><h1>Compare Receipt &amp; Statement</h1>
+          <p><a href='{esc(back)}'>Back to This Reconciliation Entry</a></p><p>Review both documents, then return to reconciliation to confirm the match.</p>
+          <form method='get' class='comparison-picker'><label>Approved receipt<select name='transaction_id'>{options}</select></label><button>Compare Selected Receipt</button></form>{warning}</div>
+          <div class='receipt-statement-compare'><section class='card compare-pane'><h2>Receipt</h2><details><summary>Saved Receipt Details</summary>{receipt_details}</details>
+          <div class='compare-zoom'><button type='button' data-compare-zoom='out'>Zoom Out</button><button type='button' data-compare-zoom='in'>Zoom In</button><button type='button' data-compare-zoom='fit'>Fit Width</button><span id='compare-zoom-level' aria-live='polite'>100%</span></div>
+          <div class='compare-images'>{preview}</div></section>
+          <section class='card compare-pane'><h2>Statement Entry</h2><p>{esc(record['original_name'])} · Entry {charge['line_no']}</p>
+          <p>Statement member: <strong>{esc(charge['member_name'])}</strong><br>Assigned driver: <strong>{esc(driver_name)}</strong></p>{legacy}
+          <table class='compare-statement-table'>{statement_fields}</table>
+          <p><a href='/fuel/reconciliation/{batch}/statement#statement-line-{charge['line_no']}' target='_blank' rel='noopener'>Open This Entry in the Full Statement</a></p></section></div>
+          <script>(()=>{{let zoom=100;document.querySelectorAll('[data-compare-zoom]').forEach(button=>button.addEventListener('click',()=>{{zoom=button.dataset.compareZoom==='fit'?100:Math.max(50,Math.min(250,zoom+(button.dataset.compareZoom==='in'?25:-25)));document.querySelectorAll('.compare-receipt-page').forEach(image=>image.style.width=zoom+'%');document.getElementById('compare-zoom-level').textContent=zoom+'%';}}));}})();</script>""")
 
     @app.post('/fuel/reconciliation/<batch>/members')
     def statement_members(batch):
@@ -436,15 +508,15 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
                     extra='Already matched elsewhere: '+owner_label(owner) if occupied else 'Manual review'
                     if occupied:blocked[tx['id']]=(tx,owner)
                     candidates+=f"<option value='{esc(tx['id'])}' {'disabled' if occupied else ''}>{esc(tx['purchased_on'])} | ${tx['cents']/100:,.2f} | {esc(tx['merchant'])} | {esc(extra)}</option>"
-            links=' '.join(f"<a href='/fuel/receipts/{esc(tx['receipt_id'])}' target='_blank' rel='noopener'>View {esc(tx['purchased_on'])} receipt (${tx['cents']/100:,.2f})</a>" for tx in row['candidates'])
-            if row['receipt']:links+=f" <a href='/fuel/receipts/{esc(row['receipt']['receipt_id'])}'>View linked receipt</a>"
+            links=' '.join(f"<a href='/fuel/receipts/{esc(tx['receipt_id'])}' target='_blank' rel='noopener'>View {esc(tx['purchased_on'])} receipt (${tx['cents']/100:,.2f})</a> · <a href='{esc(comparison_url(batch,row['id'],tx['id']))}' target='_blank' rel='noopener'>Compare Receipt &amp; Statement</a><br>" for tx in row['candidates'])
+            if row['receipt']:links+=f" <a href='/fuel/receipts/{esc(row['receipt']['receipt_id'])}'>View linked receipt</a> · <a href='{esc(comparison_url(batch,row['id'],row['receipt']['id']))}' target='_blank' rel='noopener'>Compare Receipt &amp; Statement</a>"
             conflicts=''
             for tx,owner in blocked.values():
                 conflicts+=f"""<section><h4>Receipt: {esc(tx['purchased_on'])} · ${tx['cents']/100:,.2f} · {esc(tx['merchant'])}</h4>
                   <p>Already matched to <strong>{esc(owner_label(owner))}</strong>.</p>
                   <p>Statement: {esc(owner['match_statement'])} · CSV line {owner['match_line']}<br>
                   Charge: {esc(owner['match_date'])} · ${owner['match_cents']/100:,.2f} · {esc(owner['match_description'])}</p>
-                  <p><a href='{esc(match_url(owner))}'>Open existing match</a></p>{unmatch_form(owner,row['id'])}</section>"""
+                  <p><a href='{esc(match_url(owner))}'>Open existing match</a> · <a href='{esc(comparison_url(batch,row['id'],tx['id']))}' target='_blank' rel='noopener'>Compare Receipt &amp; Statement</a></p>{unmatch_form(owner,row['id'])}</section>"""
             if conflicts:conflicts=f"<details><summary>Receipts already matched elsewhere ({len(blocked)}) — view details or unmatch</summary><p>Unmatching releases the receipt and returns the original charge to review. Confirm a new match separately.</p>{conflicts}</details>"
             own_review=entry_reviews.get(row['id'])
             unmatch=unmatch_form(own_review,row['id']) if own_review and own_review['decision']=='matched' and own_review['transaction_id'] else ''
@@ -462,6 +534,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
               <form method='post' action='/fuel/reconciliation/{batch}/entries/{row['id']}/review'>
               {view_fields()}
               <label>Approved receipt<select name='transaction_id'><option value=''>Choose a receipt to confirm</option>{candidates}</select></label>
+              <button formaction='{esc(comparison_url(batch,row['id']))}' formmethod='get' formtarget='_blank'>Compare Selected Receipt &amp; Statement</button>
               <label>Review note / exclusion reason<input name='note' maxlength='1000'></label>
               <label><input name='confirmed' value='yes' type='checkbox' style='width:auto;'> I checked the driver, date, station and amount against this receipt.</label>
               <button name='action' value='matched'>Confirm Receipt Match</button>
