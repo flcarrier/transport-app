@@ -153,6 +153,12 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
         return f'/fuel/reconciliation/{batch}?page={position//50+1}#entry-{entry}'
     def match_url(review):
         return f"/fuel/reconciliation/{review['match_batch']}?page={review['match_position']//50+1}#entry-{review['entry_id']}"
+    def keep_unresolved_view(batch,destination):
+        if request.form.get('return_unresolved')=='1':
+            raw=request.form.get('return_page','1')
+            page_no=max(1,min(100,int(raw))) if raw.isdigit() and len(raw)<=3 else 1
+            return f'/fuel/reconciliation/{batch}?unresolved=1&page={page_no}#review-entries'
+        return destination
     def rows_for(batch,reviews=None):
         entries=[dict(r,id=r['id'],date=r['purchased_on'],member=r['member_name'],fuel=r['is_fuel']) for r in query('SELECT * FROM card_statement_entries WHERE batch_id=? ORDER BY line_no',(batch,))]
         receipts=[dict(r) for r in query('''SELECT f.*,d.name AS driver_name FROM fuel_transactions f LEFT JOIN drivers d ON d.id=f.driver_id
@@ -240,7 +246,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
                     run(conn,'INSERT INTO card_statement_events(id,batch_id,action,details_json,created_at) VALUES (?,?,?,?,?)',(uuid.uuid4().hex,batch,'driver assignments',json.dumps(assignments),now))
                     conn.commit()
                 except Exception:conn.rollback();raise
-            return redirect('/fuel/reconciliation/'+batch)
+            return redirect(keep_unresolved_view(batch,'/fuel/reconciliation/'+batch))
         except ValueError as exc:return fail(str(exc))
     @app.post('/fuel/reconciliation/<batch>/entries/<entry>/review')
     def statement_review(batch,entry):
@@ -252,6 +258,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
             return_entry=request.form.get('return_entry',entry)
             destination=entry_url(return_batch,return_entry)
             if not destination:raise ValueError('The return statement entry no longer exists. Reload the statement.')
+            destination=keep_unresolved_view(return_batch,destination)
             with closing(db()) as conn:
                 try:
                     if not postgres:conn.execute('BEGIN IMMEDIATE')
@@ -322,6 +329,10 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
         reviews=load_reviews();rows=rows_for(batch,reviews)
         drivers=query('SELECT id,name,is_deleted FROM drivers ORDER BY name');names={d['id']:d['name'] for d in drivers}
         mapping={r['member_key']:r['driver_id'] for r in query('SELECT * FROM card_statement_members')}
+        unresolved_only=request.args.get('unresolved')=='1'
+        raw_page=request.args.get('page','1')
+        page_no=max(1,int(raw_page)) if raw_page.isdigit() and len(raw_page)<=3 else 1
+        view_fields=lambda:f"<input type='hidden' name='return_unresolved' value='1'><input type='hidden' name='return_page' value='{page_no}'>" if unresolved_only else ''
         used_matches={r['transaction_id']:r for r in reviews if r['decision']=='matched' and r['transaction_id']}
         entry_reviews={r['entry_id']:r for r in reviews}
         def owner_label(review):
@@ -334,6 +345,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
               <input type='hidden' name='expected_reviewed_at' value='{esc(review['reviewed_at'])}'>
               <input type='hidden' name='return_batch' value='{esc(batch)}'>
               <input type='hidden' name='return_entry' value='{esc(return_entry)}'>
+              {view_fields()}
               <button>Unmatch Receipt</button></form>"""
         excluded=[r for r in rows if not is_posted(r)]
         rows=[r for r in rows if is_posted(r)]
@@ -354,12 +366,15 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
         all_approved=query('SELECT f.id,f.driver_id,f.purchased_on,f.cents,f.merchant,f.receipt_id FROM fuel_transactions f JOIN fuel_receipts r ON r.id=f.receipt_id AND r.transaction_id=f.id AND r.is_discarded=0 WHERE f.receipt_id IS NOT NULL')
         by_driver={}
         for tx in all_approved:by_driver.setdefault(tx['driver_id'],[]).append(tx)
-        page_no=max(1,int(request.args.get('page','1'))) if request.args.get('page','1').isdigit() else 1
-        page_no=min(page_no,max(1,(len(rows)+49)//50))
-        visible=rows[(page_no-1)*50:page_no*50]
-        paging=f"<p>Entries {(page_no-1)*50+1} through {min(page_no*50,len(rows))} of {len(rows)}. Missing-receipt list includes all pages.</p>" if rows else '<p>No cleared, posted or settled charges to reconcile.</p>'
-        if page_no>1:paging+=f"<a href='?page={page_no-1}'>Previous entries</a> "
-        if page_no*50<len(rows):paging+=f"<a href='?page={page_no+1}'>Next entries</a>"
+        view_rows=[row for row in rows if not is_resolved(row)] if unresolved_only else rows
+        page_no=min(page_no,max(1,(len(view_rows)+49)//50))
+        visible=view_rows[(page_no-1)*50:page_no*50]
+        mode='unresolved entries only' if unresolved_only else 'all posted entries'
+        paging=f'<p>Showing {mode}: {len(view_rows)} of {len(rows)} entries.</p>'
+        paging+=f"<p>Entries {(page_no-1)*50+1} through {min(page_no*50,len(view_rows))} of {len(view_rows)}. Missing-receipt list includes all pages.</p>" if view_rows else '<p>No unresolved entries remain.</p>' if unresolved_only else '<p>No cleared, posted or settled charges to reconcile.</p>'
+        scope='unresolved=1&' if unresolved_only else ''
+        if page_no>1:paging+=f"<a href='?{scope}page={page_no-1}'>Previous entries</a> "
+        if page_no*50<len(view_rows):paging+=f"<a href='?{scope}page={page_no+1}'>Next entries</a>"
         excluded_html=''.join(f"<li>{esc(r['date'])} - {esc(r['member'])} - ${r['debit_cents']/100:,.2f} - {esc(r['description'])} ({esc(r['status'])})</li>" for r in excluded)
         cards=''
         for row in visible:
@@ -403,6 +418,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
               <p>{esc(row['member'])} → {esc(names.get(row['driver_id'],'Unassigned driver'))} · Statement: {esc(statement_status(row['status']))}</p>
               <p style='color:{color};font-weight:bold;'>{state}: {esc(row['result'])}</p><p>{esc(row['note'])}</p><p>{links}</p>{unmatch}{conflicts}
               <form method='post' action='/fuel/reconciliation/{batch}/entries/{row['id']}/review'>
+              {view_fields()}
               <label>Approved receipt<select name='transaction_id'><option value=''>Choose a receipt to confirm</option>{candidates}</select></label>
               <label>Review note / exclusion reason<input name='note' maxlength='1000'></label>
               <label><input name='confirmed' value='yes' type='checkbox' style='width:auto;'> I checked the driver, date, station and amount against this receipt.</label>
@@ -417,9 +433,12 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
           <details><summary>Excluded pending / unposted charges ({len(excluded)})</summary><ul>{excluded_html or '<li>None.</li>'}</ul></details>
           <p>{totals}</p><p>Matches use approved receipts and your driver assignments. A receipt can reconcile only one charge. Recheck flagged date/amount differences. Uploading this statement never adds another fuel purchase.</p>
           <p>Different exports may overlap because this CSV has no transaction IDs. Review repeated charges before confirming them.</p>
-          <details open><summary>Assign Statement Members to Drivers</summary><form method='post' action='/fuel/reconciliation/{batch}/members'><div class='form-grid'>{assignment}</div><button>Save Driver Assignments</button></form></details>
+          <details open><summary>Assign Statement Members to Drivers</summary><form method='post' action='/fuel/reconciliation/{batch}/members'>{view_fields()}<div class='form-grid'>{assignment}</div><button>Save Driver Assignments</button></form></details>
           <h2>Missing Fuel Receipts by Driver</h2>{requests or '<p>No confirmed missing fuel receipts yet. Resolve unassigned drivers and review items before treating the statement as complete.</p>'}
           <a href='/fuel/reconciliation/{batch}/missing.csv'>Download Missing Receipt List</a> · <a href='/fuel/receipts'>Upload Fuel Receipts</a> · <a href='/fuel/reconciliation'>All Statements</a>
-          <h2>Review Entries</h2>{paging}<label>Show entries on this page<select id='reconciliation-filter'><option value=''>All entries</option>{''.join(f"<option value='{esc(label)}'>{esc(label)}</option>" for label in sorted(counts))}</select></label></div>
+          <h2 id='review-entries'>Review Entries</h2>
+          <form method='get'><button name='unresolved' value='1' aria-pressed='{str(unresolved_only).lower()}'>Show Unresolved Only</button>
+          <button name='unresolved' value='0' aria-pressed='{str(not unresolved_only).lower()}'>Show All Entries</button></form>
+          {paging}<label>Show entries on this page<select id='reconciliation-filter'><option value=''>All entries on this page</option>{''.join(f"<option value='{esc(label)}'>{esc(label)}</option>" for label in sorted({r['result'] for r in view_rows}))}</select></label></div>
           <div style='display:grid;gap:14px;'>{cards}</div>
           <script>document.getElementById('reconciliation-filter').addEventListener('change',event=>{{document.querySelectorAll('[data-reconcile-entry]').forEach(row=>row.hidden=!!event.target.value&&row.dataset.reconcileResult!==event.target.value);}});</script>""")
