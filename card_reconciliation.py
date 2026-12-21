@@ -222,22 +222,25 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
                 return send_file(BytesIO(data),mimetype='text/csv',as_attachment=True,download_name=record['original_name'].replace('\\','/').split('/')[-1])
             try:text=data.decode('utf-8-sig')
             except UnicodeDecodeError:text=data.decode('cp1252')
-            reader=csv.reader(StringIO(text,newline=''));columns=next(reader,[]);values=[row for row in reader if any(row)]
+            reader=csv.reader(StringIO(text,newline=''));columns=next(reader,[])
+            # DictReader skips empty lines before the import assigns its entry numbers.
+            records=[(line,row) for line,row in enumerate((row for row in reader if row),2) if any(row)]
             notice=f"<p><a href='?download=1'>Download Original CSV</a></p>"
         else:
             columns=['Date','Description','Debit','Credit','Member Name','Status']
-            values=[[r['purchased_on'],r['description'],f"{r['debit_cents']/100:.2f}" if r['debit_cents'] else '',f"{r['credit_cents']/100:.2f}" if r['credit_cents'] else '',r['member_name'],r['status']] for r in query('SELECT * FROM card_statement_entries WHERE batch_id=? ORDER BY line_no',(batch,))]
+            records=[(r['line_no'],[r['purchased_on'],r['description'],f"{r['debit_cents']/100:.2f}" if r['debit_cents'] else '',f"{r['credit_cents']/100:.2f}" if r['credit_cents'] else '',r['member_name'],r['status']]) for r in query('SELECT * FROM card_statement_entries WHERE batch_id=? ORDER BY line_no',(batch,))]
             notice='<p>The original file was not retained for this older upload. These are its imported entries. Upload the same CSV again to enable downloading the original; existing reconciliation decisions will be kept.</p>'
         status_column=next((n for n,value in enumerate(columns) if value.strip().casefold()=='status'),None)
         if status_column is not None:
             columns[status_column]='Statement status (pending / posted)'
-            values=[[statement_status(value) if n==status_column else value for n,value in enumerate(row)] for row in values]
+            records=[(line,[statement_status(value) if n==status_column else value for n,value in enumerate(row)]) for line,row in records]
         header=''.join(f'<th>{esc(value)}</th>' for value in columns)
-        rows=''.join('<tr data-statement-row>'+''.join(f'<td>{esc(value)}</td>' for value in row)+'</tr>' for row in values)
-        return page(f"""<div class='card'><h1>Uploaded Statement</h1><p>{esc(record['original_name'])} · {len(values)} entries</p>{notice}
+        rows=''.join(f"<tr id='statement-line-{line}' data-statement-row tabindex='-1'>"+''.join(f'<td>{esc(value)}</td>' for value in row)+'</tr>' for line,row in records)
+        return page(f"""<style>[data-statement-row]{{scroll-margin-top:24px;}}[data-statement-row]:target{{outline:3px solid #d97706;}}[data-statement-row]:target td{{background:#fff3bf;}}</style>
+          <div class='card'><h1>Uploaded Statement</h1><p>{esc(record['original_name'])} · {len(records)} entries</p>{notice}
           <p><a href='/fuel/reconciliation/{batch}'>Back to Reconciliation</a></p>
           <label>Search statement<input id='statement-search' type='search' placeholder='Amount, date, driver or station'></label>
-          <p id='statement-count'>{len(values)} entries shown. Includes payments, credits and any pending entries as uploaded.</p>
+          <p id='statement-count'>{len(records)} entries shown. Includes payments, credits and any pending entries as uploaded.</p>
           <div style='overflow:auto;'><table><thead><tr>{header}</tr></thead><tbody>{rows}</tbody></table></div></div>
           <script>document.getElementById('statement-search').addEventListener('input',event=>{{const term=event.target.value.toLowerCase().trim();let count=0;document.querySelectorAll('[data-statement-row]').forEach(row=>{{row.hidden=!!term&&!row.innerText.toLowerCase().includes(term);if(!row.hidden)count++;}});document.getElementById('statement-count').textContent=count+' entries shown';}});</script>""")
 
@@ -453,7 +456,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
             state='Resolved' if resolved else 'Needs attention'
             amount=row['debit_cents'] or -row['credit_cents']
             cards+=f"""<article class='card' id='entry-{row['id']}' data-reconcile-entry data-reconcile-result='{esc(row['result'])}'>
-              <h3 style='color:{color};'>{row['date']} - ${amount/100:,.2f} - {esc(row['description'])}</h3>
+              <h3 style='color:{color};'><a href='/fuel/reconciliation/{batch}/statement#statement-line-{row['line_no']}' target='_blank' rel='noopener' style='color:inherit;text-decoration:underline;' title='View this entry in the uploaded statement'>{row['date']} - ${amount/100:,.2f} - {esc(row['description'])}</a></h3>
               <p>{esc(row['member'])} → {esc(names.get(row['driver_id'],'Unassigned driver'))} · Statement: {esc(statement_status(row['status']))}</p>
               <p style='color:{color};font-weight:bold;'>{state}: {esc(row['result'])}</p><p>{esc(row['note'])}</p><p>{links}</p>{unmatch}{conflicts}{remove_duplicate}
               <form method='post' action='/fuel/reconciliation/{batch}/entries/{row['id']}/review'>
