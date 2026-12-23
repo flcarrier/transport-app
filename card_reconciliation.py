@@ -254,12 +254,12 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
           <script>document.getElementById('statement-search').addEventListener('input',event=>{{const term=event.target.value.toLowerCase().trim();let count=0;document.querySelectorAll('[data-statement-row]').forEach(row=>{{row.hidden=!!term&&!row.innerText.toLowerCase().includes(term);if(!row.hidden)count++;}});document.getElementById('statement-count').textContent=count+' entries shown';}});</script>""")
 
     @app.get('/fuel/reconciliation/<batch>/entries/<entry>/compare')
-    def compare_receipt_statement(batch,entry):
+    def compare_receipt_statement(batch,entry,message='',status_code=200):
         record=query_one('SELECT * FROM card_statement_batches WHERE id=?',(batch,))
         charge=query_one('SELECT * FROM card_statement_entries WHERE id=? AND batch_id=?',(entry,batch))
         if not record or not charge:return fail('Statement entry not found.',404)
         review=query_one('SELECT * FROM card_statement_reviews WHERE entry_id=?',(entry,))
-        selected=request.args.get('transaction_id','') or (review['transaction_id'] if review and review['decision']=='matched' else '')
+        selected=(request.form.get('transaction_id','') if request.method=='POST' else request.args.get('transaction_id','')) or (review['transaction_id'] if review and review['decision']=='matched' else '')
         approved=[dict(r) for r in query('''SELECT f.*,d.name AS driver_name FROM fuel_transactions f
             JOIN fuel_receipts r ON r.id=f.receipt_id AND r.transaction_id=f.id AND r.is_discarded=0
             LEFT JOIN drivers d ON d.id=f.driver_id WHERE f.receipt_id IS NOT NULL''')]
@@ -295,6 +295,27 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
         saved=saved_view()
         back=(f"/fuel/reconciliation/{batch}?unresolved={int(saved['unresolved'])}&page={saved['page']}#entry-{entry}" if saved.get('batch')==batch else entry_url(batch,entry))
         legacy="<p>The original upload was not retained; these are the saved imported statement fields.</p>" if original is None else ''
+        match_current=bool(receipt and is_posted(charge) and review and review['decision']=='matched' and review['transaction_id']==selected and review['fingerprint']==snapshot(receipt,driver_id))
+        match_controls=''
+        if match_current:
+            match_controls="<p role='status' style='color:#15803d;font-weight:bold;'>Match confirmed.</p><button type='button' disabled>Match Confirmed</button>"
+        elif receipt and is_posted(charge) and charge['debit_cents'] and driver_id and receipt['driver_id']==driver_id and not (review and review['decision']=='duplicate'):
+            version=''.join(f"<input type='hidden' name='expected_review_{key}' value='{esc((review[key] or '') if review else '')}'>" for key in ('decision','transaction_id','fingerprint','reviewed_at'))
+            note=request.form.get('note','') if request.method=='POST' else ''
+            match_controls=f"""<form method='post' action='/fuel/reconciliation/{batch}/entries/{entry}/review'>
+              <input type='hidden' name='action' value='matched'><input type='hidden' name='return_compare' value='1'>
+              <input type='hidden' name='transaction_id' value='{esc(selected)}'>
+              <input type='hidden' name='expected_receipt_fingerprint' value='{snapshot(receipt,driver_id)}'>{version}
+              <label>Review note (required for a date or amount difference)<input name='note' maxlength='1000' value='{esc(note)}'></label>
+              <label><input type='checkbox' name='confirmed' value='yes' required style='width:auto;'> I checked the driver, date, station and amount against this receipt.</label>
+              <button>Confirm Match</button></form>"""
+        elif receipt:
+            reason=('Pending or unposted charges are excluded from matching.' if not is_posted(charge) else
+                    'Credits / payments cannot be matched as fuel purchases.' if not charge['debit_cents'] else
+                    'Restore this removed duplicate entry in reconciliation before matching it.' if review and review['decision']=='duplicate' else
+                    'Assign the statement member to the receipt driver before matching.')
+            match_controls=f"<p role='status'>{reason}</p>"
+        alert=f"<p role='alert' style='color:#b91c1c;font-weight:bold;'>{esc(message)}</p>" if message else ''
         return page(f"""<style>
           .receipt-statement-compare{{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:start;}}
           .compare-pane{{min-width:0;overflow-wrap:anywhere;}}.compare-pane table{{table-layout:fixed;}}.compare-pane th{{width:34%;}}
@@ -305,16 +326,17 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
           .compare-statement-table{{border:2px solid #d97706;}}.compare-statement-table td{{background:#fff3bf;}}
           @media(max-width:800px){{.receipt-statement-compare{{grid-template-columns:minmax(0,1fr);}}}}
           </style><div class='card'><h1>Compare Receipt &amp; Statement</h1>
-          <p><a href='{esc(back)}'>Back to This Reconciliation Entry</a></p><p>Review both documents, then return to reconciliation to confirm the match.</p>
-          <form method='get' class='comparison-picker'><label>Approved receipt<select name='transaction_id'>{options}</select></label><button>Compare Selected Receipt</button></form>{warning}</div>
+          <p><a href='{esc(back)}'>Back to This Reconciliation Entry</a></p><p>Review both documents, then use Confirm Match beside the statement entry.</p>
+          <form method='get' action='{esc(comparison_url(batch,entry))}' class='comparison-picker'><label>Approved receipt<select name='transaction_id'>{options}</select></label><button>Compare Selected Receipt</button></form>{warning}{alert}</div>
           <div class='receipt-statement-compare'><section class='card compare-pane'><h2>Receipt</h2><details><summary>Saved Receipt Details</summary>{receipt_details}</details>
           <div class='compare-zoom'><button type='button' data-compare-zoom='out'>Zoom Out</button><button type='button' data-compare-zoom='in'>Zoom In</button><button type='button' data-compare-zoom='fit'>Fit Width</button><span id='compare-zoom-level' aria-live='polite'>100%</span></div>
           <div class='compare-images'>{preview}</div></section>
           <section class='card compare-pane'><h2>Statement Entry</h2><p>{esc(record['original_name'])} · Entry {charge['line_no']}</p>
           <p>Statement member: <strong>{esc(charge['member_name'])}</strong><br>Assigned driver: <strong>{esc(driver_name)}</strong></p>{legacy}
           <table class='compare-statement-table'>{statement_fields}</table>
+          {match_controls}
           <p><a href='/fuel/reconciliation/{batch}/statement#statement-line-{charge['line_no']}' target='_blank' rel='noopener'>Open This Entry in the Full Statement</a></p></section></div>
-          <script>(()=>{{let zoom=100;document.querySelectorAll('[data-compare-zoom]').forEach(button=>button.addEventListener('click',()=>{{zoom=button.dataset.compareZoom==='fit'?100:Math.max(50,Math.min(250,zoom+(button.dataset.compareZoom==='in'?25:-25)));document.querySelectorAll('.compare-receipt-page').forEach(image=>image.style.width=zoom+'%');document.getElementById('compare-zoom-level').textContent=zoom+'%';}}));}})();</script>""")
+          <script>(()=>{{let zoom=100;document.querySelectorAll('[data-compare-zoom]').forEach(button=>button.addEventListener('click',()=>{{zoom=button.dataset.compareZoom==='fit'?100:Math.max(50,Math.min(250,zoom+(button.dataset.compareZoom==='in'?25:-25)));document.querySelectorAll('.compare-receipt-page').forEach(image=>image.style.width=zoom+'%');document.getElementById('compare-zoom-level').textContent=zoom+'%';}}));}})();</script>"""),status_code
 
     @app.post('/fuel/reconciliation/<batch>/members')
     def statement_members(batch):
@@ -343,6 +365,9 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
         charge=query_one('SELECT * FROM card_statement_entries WHERE id=? AND batch_id=?',(entry,batch))
         if not charge:return fail('Statement entry not found.',404)
         action=request.form.get('action');note=request.form.get('note','').strip()[:1000]
+        return_compare=request.form.get('return_compare')=='1' and action=='matched'
+        def review_error(message,code=400):
+            return compare_receipt_statement(batch,entry,message=message,status_code=code) if return_compare else fail(message,code)
         try:
             return_batch=request.form.get('return_batch',batch)
             return_entry=request.form.get('return_entry',entry)
@@ -396,6 +421,13 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
                             tx=run(conn,'SELECT * FROM fuel_transactions WHERE id=? AND receipt_id IS NOT NULL'+(' FOR UPDATE' if postgres else ''),(txid,)).fetchone()
                             if not tx or tx['driver_id']!=mapping['driver_id']:raise ValueError('Choose an approved receipt for the assigned driver.')
                             if not run(conn,'SELECT id FROM fuel_receipts WHERE id=? AND transaction_id=? AND is_discarded=0',(tx['receipt_id'],tx['id'])).fetchone():raise ValueError('This receipt is not approved.')
+                            if return_compare:
+                                previous=run(conn,'SELECT * FROM card_statement_reviews WHERE entry_id=?',(entry,)).fetchone()
+                                expected=[request.form.get('expected_review_'+key) for key in ('decision','transaction_id','fingerprint','reviewed_at')]
+                                actual=[(previous[key] or '') if previous else '' for key in ('decision','transaction_id','fingerprint','reviewed_at')]
+                                if expected!=actual or request.form.get('expected_receipt_fingerprint')!=snapshot(tx,mapping['driver_id']):
+                                    raise ValueError('The receipt, assignment or match changed after this comparison opened. Review the updated comparison before confirming again.')
+                                if previous and previous['decision']=='duplicate':raise ValueError('Restore this removed duplicate entry before matching it.')
                             if (tx['cents']!=charge['debit_cents'] or tx['purchased_on']!=charge['purchased_on']) and not note:raise ValueError('Explain the date or amount difference before confirming this match.')
                             occupied=run(conn,'''SELECT r.entry_id,e.status FROM card_statement_reviews r JOIN card_statement_entries e ON e.id=r.entry_id
                                 WHERE r.transaction_id=? AND r.entry_id!=?''',(txid,entry)).fetchone()
@@ -414,9 +446,9 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
                     run(conn,'INSERT INTO card_statement_events(id,batch_id,entry_id,action,details_json,created_at) VALUES (?,?,?,?,?,?)',(uuid.uuid4().hex,batch,entry,action,json.dumps(details),datetime.now().isoformat()))
                     conn.commit()
                 except Exception:conn.rollback();raise
-            return redirect(destination)
-        except ValueError as exc:return fail(str(exc))
-        except Exception:app.logger.exception('Reconciliation failed');return fail('The match could not be saved. Refresh and review whether the receipt was already used.',409)
+            return redirect(comparison_url(batch,entry,request.form['transaction_id']) if return_compare else destination)
+        except ValueError as exc:return review_error(str(exc))
+        except Exception:app.logger.exception('Reconciliation failed');return review_error('The match could not be saved. Refresh and review whether the receipt was already used.',409)
     @app.get('/fuel/reconciliation/<batch>/missing.csv')
     def missing_csv(batch):
         if not query_one('SELECT id FROM card_statement_batches WHERE id=?',(batch,)):return fail('Statement not found.',404)

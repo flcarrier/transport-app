@@ -3095,7 +3095,7 @@ def driver_report():
         f"<option value='{d['id']}' {selected(d['id'], driver_id)}>{html_attr(d['name'])}{' — Deleted profile (historical)' if d['is_deleted'] else ''}</option>" for d in drivers
     )
 
-    rows = "<tr><td colspan='13'>Select a driver and run the report.</td></tr>"
+    rows = "<tr><td colspan='14'>Select a driver and run the report.</td></tr>"
     mileage_rows = "<tr><td colspan='7'>Select a driver and dates, then click Load Trips / Enter Miles.</td></tr>"
     if driver_id:
         sql = """
@@ -3138,6 +3138,7 @@ def driver_report():
             report_rows.append(
                 f"<tr data-report-load='{r['id']}' {'hidden' if omitted else ''}>"
                 f"<td>{r['load_no'] or ''}</td>"
+                f"<td>{html_attr(r['driver_name'] or 'Unassigned')}</td>"
                 f"<td>{r['customer_name'] or ''}</td>"
                 f"<td>{r['origin'] or ''}</td>"
                 f"<td>{r['origin_zip'] or ''}</td>"
@@ -3154,7 +3155,7 @@ def driver_report():
             )
 
         mileage_rows = "".join(mileage_items) or "<tr><td colspan='7'>No loads found for this driver and date range.</td></tr>"
-        rows = "".join(report_rows) or "<tr><td colspan='13'>No loads found for that driver and date range.</td></tr>"
+        rows = "".join(report_rows) or "<tr><td colspan='14'>No loads found for that driver and date range.</td></tr>"
 
     current_driver = next((d for d in drivers if str(d['id']) == str(driver_id)), None)
     profile_rate = current_driver['pay_rate_per_mile'] if current_driver else None
@@ -3183,6 +3184,7 @@ def driver_report():
       <div style='overflow-x:auto;'><table>
         <tr>
           <th>Load #</th>
+          <th>Driver</th>
           <th>Customer</th>
           <th>Origin</th>
           <th>Origin ZIP</th>
