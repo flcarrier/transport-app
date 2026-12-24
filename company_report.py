@@ -172,9 +172,12 @@ def register_company_report(app,query,query_one,page,esc,controls,statement_data
             <label>End date<input type='date' name='end' value='{esc(end)}' required></label>
             {controls()}<button>Run / Download Company PDF</button>
             <button formaction='/company-report' formmethod='get'>Load Trips / Enter Miles</button>
+            <button data-rerun-company-report formaction='/company-report' formmethod='get'>Rerun Report</button>
+            <button type='button' data-undo-company-exclusions disabled>Undo Exclusion Change</button>
             <button formaction='/company-report/miles' formmethod='post'>Save Miles</button>
             <button type='button' data-clear-report>Clear Entry</button></form>
           <p>Uses the same driver profile, Trip Details Total Miles, empty miles, pay rate, credits and deductions as Driver Report, with confirmation and fuel totals added.</p>
+          <p>Rerun Report recalculates using the current trip and fuel exclusions. Undo Exclusion Change restores the previous selection for this driver and date range. Saved loads and receipts are unchanged.</p>
           <p>Load trips to enter empty miles, then run the company PDF.</p></div>{report}""")
 
     @app.route('/company-report/miles',methods=['POST'])

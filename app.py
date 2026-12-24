@@ -190,7 +190,7 @@ BASE_HTML = """
  function save(){if(clearing)return;try{const data=values();localStorage.setItem(key,JSON.stringify({values:data,query:queryFor(data)}));if(loadedFuelKey&&fuelKey(data)===loadedFuelKey&&fuelFields().length)localStorage.setItem(loadedFuelKey,JSON.stringify(fuelFields().filter(el=>el.checked).map(el=>el.name)));}catch(e){}}
  const url=new URL(location.href),previous=read();
  if(url.searchParams.get('clear_entry')==='1'){
-   try{const scope=previous?.values&&fuelKey(previous.values);if(scope)localStorage.removeItem(scope);localStorage.removeItem(key);}catch(e){}history.replaceState(null,'',path);
+   try{const scope=previous?.values&&fuelKey(previous.values);if(scope){localStorage.removeItem(scope);localStorage.removeItem(scope+':undo');}localStorage.removeItem(key);}catch(e){}history.replaceState(null,'',path);
  }else if(!url.search&&previous&&previous.values?.driver_id&&previous.values?.start&&previous.values?.end){
    location.replace(path+'?'+previous.query);return;
  }else if(previous?.values){
@@ -208,6 +208,35 @@ BASE_HTML = """
      save();location.replace(path+'?'+params.toString());return;
    }
  }
+ // Keep applied exclusion selections separate from unsaved checkbox edits.
+ const undo=form.querySelector('[data-undo-company-exclusions]'),rerun=form.querySelector('[data-rerun-company-report]');
+ if(loadedFuelKey&&undo&&rerun){
+   const historyKey=loadedFuelKey+':undo';
+   const selection=()=>fuelFields().filter(el=>el.checked).map(el=>el.name).sort();
+   const applied=fuelFields().filter(el=>renderedValues[el.name]).map(el=>el.name).sort();
+   const same=(left,right)=>JSON.stringify(left)===JSON.stringify(right);
+   let steps={current:applied,past:[]};
+   try{
+     const stored=JSON.parse(localStorage.getItem(historyKey)||'null');
+     if(stored&&Array.isArray(stored.current)&&Array.isArray(stored.past)&&[stored.current,...stored.past].every(row=>Array.isArray(row)&&row.every(name=>typeof name==='string'&&(name.startsWith('omit_load_')||name.startsWith('omit_fuel_'))))){
+       steps=stored;
+       if(!same(steps.current,applied)){steps.past.push(steps.current);steps.current=applied;steps.past=steps.past.slice(-20);}
+     }
+   }catch(e){}
+   const remember=()=>{try{localStorage.setItem(historyKey,JSON.stringify(steps));}catch(e){}};
+   const updateUndo=()=>{undo.disabled=fuelKey(values())!==loadedFuelKey||(!steps.past.length&&same(selection(),steps.current));};
+   remember();updateUndo();
+   document.addEventListener('change',event=>{if(event.target.form===form)updateUndo();});
+   undo.addEventListener('click',()=>{
+     if(fuelKey(values())!==loadedFuelKey)return;
+     // Undo a checkbox edit first; otherwise restore the last applied report.
+     const target=!same(selection(),steps.current)?steps.current:steps.past.pop();
+     if(!target)return;
+     steps.current=target;
+     fuelFields().forEach(el=>el.checked=target.includes(el.name));
+     remember();save();updateUndo();form.requestSubmit(rerun);
+   });
+ }
  function showIncludedTrips(){fields().filter(el=>el.name.startsWith('omit_load_')).forEach(el=>{const row=document.querySelector('[data-report-load="'+el.name.slice(10)+'"]');if(row)row.hidden=el.checked;});}
  showIncludedTrips();
  form.addEventListener('input',save);form.addEventListener('change',save);form.addEventListener('submit',save);
@@ -217,7 +246,7 @@ BASE_HTML = """
  window.addEventListener('pagehide',save);
  document.querySelectorAll('.nav a').forEach(link=>link.addEventListener('click',save));
  form.querySelector('[data-clear-report]')?.addEventListener('click',()=>{
-   clearing=true;try{if(loadedFuelKey)localStorage.removeItem(loadedFuelKey);localStorage.removeItem(key);}catch(e){}
+   clearing=true;try{if(loadedFuelKey){localStorage.removeItem(loadedFuelKey);localStorage.removeItem(loadedFuelKey+':undo');}localStorage.removeItem(key);}catch(e){}
    location.assign(path+'?clear_entry=1');
  });
 })();
