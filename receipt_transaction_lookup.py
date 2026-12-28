@@ -44,8 +44,12 @@ def register_receipt_lookup(app,query,query_one,page,esc,comparison_url,member_k
         duplicates=duplicate_checks(receipts)[receipt['id']]
         duplicate_rows=''.join(f"""<tr><td>{esc(other['receipt']['driver_name'] or 'Unassigned')}</td>
             <td>{esc(other['receipt']['purchased_on'])}</td><td>{esc(other['receipt']['merchant'])}</td>
-            <td>${other['receipt']['cents']/100:,.2f}</td><td>{esc('; '.join(other['reasons']))}</td>
-            <td><a href='/fuel/receipts/{esc(other['receipt']['receipt_id'])}' target='_blank' rel='noopener'>Open Possible Duplicate</a></td></tr>""" for other in duplicates)
+            <td>${other['receipt']['cents']/100:,.2f}</td><td>{esc(other['receipt']['transaction_no'])}<br>{esc(other['receipt']['original_name'])}</td>
+            <td>{esc('; '.join(other['reasons']))}</td>
+            <td><a href='/fuel/receipts/{esc(other['receipt']['receipt_id'])}' target='_blank' rel='noopener'>Open Possible Duplicate</a>
+            <form method='get' action='/fuel/receipts/{esc(other['receipt']['receipt_id'])}/delete'>
+              <input type='hidden' name='return_lookup' value='1'><input type='hidden' name='lookup_receipt' value='{esc(receipt_id)}'>
+              <button>Delete Duplicate Receipt</button></form></td></tr>""" for other in duplicates)
         mapping={row['member_key']:row['driver_id'] for row in query('SELECT * FROM card_statement_members')}
         entries=[dict(row) for row in query('''SELECT e.*,b.original_name,v.decision,v.transaction_id
             FROM card_statement_entries e JOIN card_statement_batches b ON b.id=e.batch_id
@@ -95,7 +99,7 @@ def register_receipt_lookup(app,query,query_one,page,esc,comparison_url,member_k
           <p>Opens confirmation to permanently delete the receipt shown here and its fuel purchase. Statement entries are kept. After deleting, you return to your unmatched receipt search.</p>
           <p>Possible duplicates are suggestions based on matching saved details, not proof that scans show the same purchase. Nothing is deleted or matched automatically.</p></div>
           <div class='receipt-lookup'><section class='card'><h2>Receipt</h2>{images}</section><section class='card'>
-          <h2>Possible Duplicate Receipts</h2><div style='overflow:auto;'><table><tr><th>Driver</th><th>Date</th><th>Station</th><th>Amount</th><th>Why flagged</th><th>Receipt</th></tr>{duplicate_rows or '<tr><td colspan="6">None found.</td></tr>'}</table></div>
+          <h2>Possible Duplicate Receipts</h2><p>Use the delete button in a receipt's row to select that receipt for deletion. You return here afterward.</p><div style='overflow:auto;'><table><tr><th>Driver</th><th>Date</th><th>Station</th><th>Amount</th><th>Receipt # / file</th><th>Why flagged</th><th>Receipt</th></tr>{duplicate_rows or '<tr><td colspan="7">None found.</td></tr>'}</table></div>
           <h2>Card Statement Entries</h2><p>Posted purchases assigned to this driver or awaiting driver assignment, across all uploaded statements. Same-amount entries are listed first. Pending charges are excluded. Choose Compare to inspect the original statement beside this receipt; confirm only after review.</p>
           <label>Search statement entries<input type='search' data-lookup-search='statement' placeholder='Date, amount, station or statement'></label>
           <div style='overflow:auto;'><table><thead><tr><th>Date</th><th>Amount</th><th>Description</th><th>Assignment / review</th><th>Statement</th><th>Open</th></tr></thead><tbody data-lookup-table='statement'>{statements or '<tr><td colspan="6">No posted entries found for this driver. Review driver assignments in Statement Reconciliation.</td></tr>'}</tbody></table></div>
