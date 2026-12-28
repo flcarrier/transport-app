@@ -121,6 +121,8 @@ def reconcile(entries,receipts,mapping,reviews):
             elif candidates:row['result']='Possible match / review';row['note']='Check date, amount, station and whether the receipt was already used.'
             elif row['fuel']:row['result']='Missing receipt';row['note']='No approved scanned receipt was found for this fuel charge.'
             else:row['result']='Classify / review';row['note']='Not recognized as a fuel station. Mark as fuel or exclude it after checking.'
+        if review and review['decision']=='unmatched' and is_posted(row):
+            row['note']='The previous receipt match was removed. This statement entry is still open. Choose and confirm the correct receipt.'
         output.append(row)
     return output
 
@@ -195,6 +197,17 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
     def comparison_url(batch,entry,transaction=None):
         url=f'/fuel/reconciliation/{batch}/entries/{entry}/compare'
         return url+'?'+urlencode(dict(transaction_id=transaction)) if transaction else url
+    def remove_match_form(batch,entry,review,return_batch,return_entry,view_fields='',comparison=False,label='Remove Receipt Match'):
+        return f"""<form method='post' action='/fuel/reconciliation/{esc(batch)}/entries/{esc(entry)}/review'>
+          <input type='hidden' name='action' value='unmatch'>
+          <input type='hidden' name='expected_transaction_id' value='{esc(review['transaction_id'])}'>
+          <input type='hidden' name='expected_fingerprint' value='{esc(review['fingerprint'] or '')}'>
+          <input type='hidden' name='expected_reviewed_at' value='{esc(review['reviewed_at'])}'>
+          <input type='hidden' name='return_batch' value='{esc(return_batch)}'>
+          <input type='hidden' name='return_entry' value='{esc(return_entry)}'>
+          {"<input type='hidden' name='return_compare' value='1'>" if comparison else ''}{view_fields}
+          <p>Remove only the receipt match. The statement entry stays open for review, and the receipt stays saved.</p>
+          <button>{esc(label)}</button></form>"""
     @app.get('/fuel/reconciliation')
     def statement_home():
         saved=saved_view()
@@ -315,6 +328,10 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
                     'Restore this removed duplicate entry in reconciliation before matching it.' if review and review['decision']=='duplicate' else
                     'Assign the statement member to the receipt driver before matching.')
             match_controls=f"<p role='status'>{reason}</p>"
+        if review and review['decision']=='matched' and review['transaction_id']==selected:
+            match_controls+=remove_match_form(batch,entry,review,batch,entry,comparison=True)
+        elif review and review['decision']=='unmatched':
+            match_controls="<p role='status' style='color:#b91c1c;font-weight:bold;'>Receipt match removed. This entry remains open until you confirm the correct receipt.</p>"+match_controls
         alert=f"<p role='alert' style='color:#b91c1c;font-weight:bold;'>{esc(message)}</p>" if message else ''
         return page(f"""<style>
           .receipt-statement-compare{{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:start;}}
@@ -365,7 +382,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
         charge=query_one('SELECT * FROM card_statement_entries WHERE id=? AND batch_id=?',(entry,batch))
         if not charge:return fail('Statement entry not found.',404)
         action=request.form.get('action');note=request.form.get('note','').strip()[:1000]
-        return_compare=request.form.get('return_compare')=='1' and action=='matched'
+        return_compare=request.form.get('return_compare')=='1' and action in ('matched','unmatch')
         def review_error(message,code=400):
             return compare_receipt_statement(batch,entry,message=message,status_code=code) if return_compare else fail(message,code)
         try:
@@ -407,6 +424,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
                         if not expected or not reviewed_at or not previous or previous['decision']!='matched' or previous['transaction_id']!=expected or (previous['fingerprint'] or '')!=fingerprint or previous['reviewed_at']!=reviewed_at:
                             raise ValueError('This match changed after you opened the page. Reload the statement and review the current match before unmatching it.')
                         released=dict(previous)
+                        note=note or 'Receipt match removed. Statement entry remains open for review.'
                         run(conn,"UPDATE card_statement_reviews SET decision='unmatched',transaction_id=NULL,fingerprint=NULL,note=?,reviewed_at=? WHERE entry_id=?",(note,datetime.now().isoformat(),entry))
                     elif action in ('matched','ignored'):
                         txid=None;fingerprint=None
@@ -446,7 +464,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
                     run(conn,'INSERT INTO card_statement_events(id,batch_id,entry_id,action,details_json,created_at) VALUES (?,?,?,?,?,?)',(uuid.uuid4().hex,batch,entry,action,json.dumps(details),datetime.now().isoformat()))
                     conn.commit()
                 except Exception:conn.rollback();raise
-            return redirect(comparison_url(batch,entry,request.form['transaction_id']) if return_compare else destination)
+            return redirect(comparison_url(batch,entry,request.form['transaction_id'] if action=='matched' else None) if return_compare else destination)
         except ValueError as exc:return review_error(str(exc))
         except Exception:app.logger.exception('Reconciliation failed');return review_error('The match could not be saved. Refresh and review whether the receipt was already used.',409)
     @app.get('/fuel/reconciliation/<batch>/missing.csv')
@@ -475,16 +493,8 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
         entry_reviews={r['entry_id']:r for r in reviews}
         def owner_label(review):
             return names.get(mapping.get(member_key(review['match_member'])),'Unassigned driver')+' / '+review['match_member']
-        def unmatch_form(review,return_entry):
-            return f"""<form method='post' action='/fuel/reconciliation/{esc(review['match_batch'])}/entries/{esc(review['entry_id'])}/review'>
-              <input type='hidden' name='action' value='unmatch'>
-              <input type='hidden' name='expected_transaction_id' value='{esc(review['transaction_id'])}'>
-              <input type='hidden' name='expected_fingerprint' value='{esc(review['fingerprint'] or '')}'>
-              <input type='hidden' name='expected_reviewed_at' value='{esc(review['reviewed_at'])}'>
-              <input type='hidden' name='return_batch' value='{esc(batch)}'>
-              <input type='hidden' name='return_entry' value='{esc(return_entry)}'>
-              {view_fields()}
-              <button>Unmatch Receipt</button></form>"""
+        def unmatch_form(review,return_entry,label='Unmatch Receipt'):
+            return remove_match_form(review['match_batch'],review['entry_id'],review,batch,return_entry,view_fields(),label=label)
         excluded=[r for r in rows if not is_posted(r)]
         duplicates=[r for r in rows if r['result']=='Duplicate - removed']
         rows=[r for r in rows if is_posted(r) and r['result']!='Duplicate - removed']
@@ -551,7 +561,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
                   <p><a href='{esc(match_url(owner))}'>Open existing match</a> · <a href='{esc(comparison_url(batch,row['id'],tx['id']))}' target='_blank' rel='noopener'>Compare Receipt &amp; Statement</a></p>{unmatch_form(owner,row['id'])}</section>"""
             if conflicts:conflicts=f"<details><summary>Receipts already matched elsewhere ({len(blocked)}) — view details or unmatch</summary><p>Unmatching releases the receipt and returns the original charge to review. Confirm a new match separately.</p>{conflicts}</details>"
             own_review=entry_reviews.get(row['id'])
-            unmatch=unmatch_form(own_review,row['id']) if own_review and own_review['decision']=='matched' and own_review['transaction_id'] else ''
+            unmatch=unmatch_form(own_review,row['id'],'Remove Receipt Match') if own_review and own_review['decision']=='matched' and own_review['transaction_id'] else ''
             version=''.join(f"<input type='hidden' name='expected_{key}' value='{esc((own_review[key] or '') if own_review else '')}'>" for key in ('decision','transaction_id','fingerprint','reviewed_at'))
             remove_duplicate=f"""<form method='post' action='/fuel/reconciliation/{batch}/entries/{row['id']}/review'>
               {view_fields()}{version}<button name='action' value='duplicate'>Delete Duplicate Entry</button></form>"""
