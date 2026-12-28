@@ -709,6 +709,7 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
         receipt=query_one('SELECT * FROM fuel_receipts WHERE id=?',(receipt_id,))
         if not receipt:return fail('Receipt not found.',404)
         compare_batch=request.values.get('compare_batch','');compare_entry=request.values.get('compare_entry','')
+        return_lookup=request.values.get('return_lookup')=='1'
         comparison='';cancel='/fuel/receipts/'+receipt_id;return_fields='';context=''
         if compare_batch or compare_entry:
             if not query_one('SELECT id FROM card_statement_entries WHERE id=? AND batch_id=?',(compare_entry,compare_batch)):
@@ -720,6 +721,11 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
             else:cancel=comparison
             return_fields=f"<input type='hidden' name='compare_batch' value='{esc(compare_batch)}'><input type='hidden' name='compare_entry' value='{esc(compare_entry)}'>"
             context="<p>The statement entry will be kept. Any match to the deleted receipt will be removed so the charge can be reviewed again. A match to a different receipt is unchanged.</p>"
+        elif return_lookup:
+            cancel='/fuel/reconciliation/receipts/'+receipt_id+'/check'
+            return_fields="<input type='hidden' name='return_lookup' value='1'>"
+            context="<p>Statement entries are kept. Any match to this deleted receipt is removed so its statement charge can be reviewed again. You will return to your unmatched receipt search.</p>"
+        if comparison or return_lookup:
             purchase=query_one('SELECT f.*,d.name AS driver_name FROM fuel_transactions f LEFT JOIN drivers d ON d.id=f.driver_id WHERE f.id=?',(receipt['transaction_id'],)) if receipt['transaction_id'] else None
             if purchase:
                 context+=f"<p><strong>Receipt selected for deletion:</strong> {esc(purchase['driver_name'] or 'Unassigned driver')} · {esc(purchase['purchased_on'])} · ${purchase['cents']/100:,.2f} · {esc(purchase['merchant'])} · {esc(purchase['transaction_no'])}</p>"
@@ -734,7 +740,7 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
                     conn.rollback();return fail(str(exc),409)
                 except Exception:
                     conn.rollback();raise
-            return redirect(comparison or '/fuel/receipts')
+            return redirect(comparison or ('/fuel/reconciliation/unmatched-receipts' if return_lookup else '/fuel/receipts'))
         return page(f"""<div class='card'><h1>Delete Receipt</h1><p>{esc(receipt['original_name'])}</p>
           <p>This permanently deletes the receipt image, its fuel entry and saved duplicate check. It cannot be restored. You can upload a replacement afterward. Separate active cropped receipts are kept.</p>
           {context}<form method='post'>{return_fields}<label><input type='checkbox' name='confirmed' value='yes' required style='width:auto;'> Permanently delete this receipt and its fuel purchase. This cannot be undone.</label><button>Confirm Delete Receipt</button></form>

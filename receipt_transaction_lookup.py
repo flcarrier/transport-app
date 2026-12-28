@@ -90,7 +90,10 @@ def register_receipt_lookup(app,query,query_one,page,esc,comparison_url,member_k
         return page(f"""<style>.receipt-lookup{{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2fr);gap:16px;align-items:start;}}.receipt-lookup section{{min-width:0;}}@media(max-width:900px){{.receipt-lookup{{grid-template-columns:minmax(0,1fr);}}}}</style>
           <div class='card'><h1>Check Receipt / Find Transaction</h1><p><a href='/fuel/reconciliation/unmatched-receipts'>Back to Unmatched Receipts</a> · <a href='/fuel/receipts/{esc(receipt_id)}'>Receipt Details</a></p>
           <p>{esc(receipt['driver_name'] or 'Unassigned driver')} · {esc(receipt['purchased_on'])} · ${receipt['cents']/100:,.2f} · {esc(receipt['gallons'])} gallons · {esc(receipt['merchant'])}</p>
-          {duplicate_summary}<p>Possible duplicates are suggestions based on matching saved details, not proof that scans show the same purchase. Nothing is deleted or matched automatically.</p></div>
+          {duplicate_summary}<form method='get' action='/fuel/receipts/{esc(receipt_id)}/delete'>
+          <input type='hidden' name='return_lookup' value='1'><button>Delete Duplicate Receipt</button></form>
+          <p>Opens confirmation to permanently delete the receipt shown here and its fuel purchase. Statement entries are kept. After deleting, you return to your unmatched receipt search.</p>
+          <p>Possible duplicates are suggestions based on matching saved details, not proof that scans show the same purchase. Nothing is deleted or matched automatically.</p></div>
           <div class='receipt-lookup'><section class='card'><h2>Receipt</h2>{images}</section><section class='card'>
           <h2>Possible Duplicate Receipts</h2><div style='overflow:auto;'><table><tr><th>Driver</th><th>Date</th><th>Station</th><th>Amount</th><th>Why flagged</th><th>Receipt</th></tr>{duplicate_rows or '<tr><td colspan="6">None found.</td></tr>'}</table></div>
           <h2>Card Statement Entries</h2><p>Posted purchases assigned to this driver or awaiting driver assignment, across all uploaded statements. Same-amount entries are listed first. Pending charges are excluded. Choose Compare to inspect the original statement beside this receipt; confirm only after review.</p>
