@@ -208,6 +208,31 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
           {"<input type='hidden' name='return_compare' value='1'>" if comparison else ''}{view_fields}
           <p>Remove only the receipt match. The statement entry stays open for review, and the receipt stays saved.</p>
           <button>{esc(label)}</button></form>"""
+    @app.get('/fuel/reconciliation/unmatched-receipts')
+    def unmatched_statement_receipts():
+        receipts=query('''SELECT f.id,f.receipt_id,f.purchased_on,f.transaction_no,f.merchant,f.location,
+            f.gallons,f.cents,d.name AS driver_name
+            FROM fuel_transactions f
+            JOIN fuel_receipts r ON r.id=f.receipt_id AND r.transaction_id=f.id AND r.is_discarded=0
+            LEFT JOIN drivers d ON d.id=f.driver_id
+            WHERE NOT EXISTS (SELECT 1 FROM card_statement_reviews v
+                JOIN card_statement_entries e ON e.id=v.entry_id
+                WHERE v.transaction_id=f.id AND v.decision='matched'
+                  AND lower(trim(e.status)) IN ('cleared','posted','settled'))
+            ORDER BY f.purchased_on DESC,f.id''')
+        total=sum(row['cents'] for row in receipts)
+        rows=''.join(f"""<tr><td>{esc(row['driver_name'] or 'Unassigned driver')}</td>
+            <td>{esc(row['purchased_on'])}</td><td>{esc(row['transaction_no'])}</td>
+            <td>{esc(row['merchant'])}<br>{esc(row['location'])}</td><td>{esc(row['gallons'])}</td>
+            <td>${row['cents']/100:,.2f}</td><td>Unmatched</td>
+            <td><a href='/fuel/receipts/{esc(row['receipt_id'])}'>Open Receipt</a></td></tr>""" for row in receipts)
+        return page(f"""<div class='card'><h1>Unmatched Receipts</h1>
+          <p>{len(receipts)} unmatched approved receipt(s) · Total: ${total/100:,.2f}</p>
+          <p>Shows all saved, approved receipts across drivers, dates and statements that have no current match to a posted statement entry. Removed matches are included. Pending or unposted charges do not count as matches.</p>
+          <p>Receipts awaiting approval, imported fuel without a scanned receipt, and deleted receipts are not included. Viewing this list does not change any matches.</p>
+          <p><a href='/fuel/reconciliation'>Back to Statement Reconciliation</a> · <a href='/fuel/receipts'>All Fuel Receipts</a></p>
+          <div style='overflow:auto;'><table><tr><th>Driver</th><th>Purchase date</th><th>Receipt / transaction #</th><th>Station / location</th><th>Gallons</th><th>Total</th><th>Status</th><th>Receipt</th></tr>
+          {rows or '<tr><td colspan="8">No unmatched approved receipts found.</td></tr>'}</table></div></div>""")
     @app.get('/fuel/reconciliation')
     def statement_home():
         saved=saved_view()
@@ -216,6 +241,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
         batches=query('SELECT * FROM card_statement_batches ORDER BY uploaded_at DESC')
         history=''.join(f"<li><a href='/fuel/reconciliation/{r['id']}'>{esc(r['original_name'])}</a> - {esc(r['uploaded_at'])} · <a href='/fuel/reconciliation/{r['id']}/statement' target='_blank' rel='noopener'>Open Uploaded Statement</a></li>" for r in batches)
         return page(f"""<div class='card'><h1>Card Statement Reconciliation</h1>
+          <form method='get' action='/fuel/reconciliation/unmatched-receipts'><button>Show Unmatched Receipts</button></form>
           <p>Upload the driver credit-card CSV, assign each Member Name to a driver, then compare charges with approved scanned receipts. Statement uploads do not create fuel purchases or change driver pay.</p>
           <form method='post' action='/fuel/reconciliation/upload' enctype='multipart/form-data'>
           <label>Credit-card statement CSV<input name='file' type='file' accept='.csv' required></label><button>Upload Statement</button></form>
@@ -583,6 +609,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
               <button name='action' value='ignored'>Exclude with Reason</button>
               <button name='action' value='fuel'>Treat as Fuel</button><button name='action' value='reset'>Reset Review</button></form></article>"""
         return page(f"""<div class='card'><h1 style='color:{heading_color};'>Statement Reconciliation</h1><p>{esc(record['original_name'])} · {len(rows)} cleared / posted / settled transactions</p>
+          <form method='get' action='/fuel/reconciliation/unmatched-receipts'><button>Show Unmatched Receipts</button></form>
           <p style='color:{heading_color};font-weight:bold;'>{progress}</p>
           <p>Green means matched or excluded with a reason. Red means confirmation or review is still needed, including credits / payments that need classification.</p>
           <p><a href='/fuel/reconciliation/{batch}/statement' target='_blank' rel='noopener'>Open Uploaded Statement</a></p>

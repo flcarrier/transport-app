@@ -428,6 +428,7 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
                       f"<td>{('$'+format(r['cents']/100,',.2f')) if r['cents'] is not None else ''}</td>"
                       f"<td>{'Saved' if r['transaction_id'] else 'Not saved to fuel yet'}</td><td><a href='/fuel/receipts/{r['id']}/delete'>Delete Receipt</a></td></tr>" for r in rows)
         return page(f"""<div class='card'><h1>Scan / Upload Fuel Receipt</h1>
+          <form method='get' action='/fuel/reconciliation/unmatched-receipts'><button>Show Unmatched Receipts</button></form>
           <p><a href='/fuel/receipts/scan'>Open Phone Camera / Scan Page</a></p>
           {receipt_upload_controls()}
           <p>Card digits suggest a driver only when the match is unique. Cash or unreadable cards can be assigned manually.</p>
