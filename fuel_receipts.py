@@ -603,6 +603,7 @@ def register_receipts(app, db, query, query_one, execute, normalize_sql, page, e
         if saved:
             return page(f"""<div class='card'><h1>Saved Fuel Receipt</h1><p role='status' style='color:#176b32;font-weight:bold;'>Fuel receipt saved successfully.</p>{batch_links(receipt['id'])}<p>This receipt is already saved. Uploading it again will not create another charge.</p>
               <p>Driver: <strong>{esc(saved['driver_name'])}</strong> · Date: {saved['purchased_on']} · Gallons: {esc(saved['gallons'])} · Total: ${saved['cents']/100:,.2f}</p><p><a href='/fuel/receipts/{receipt['id']}/edit'>Edit Receipt</a> · <a href='/fuel/receipts/{receipt['id']}/delete'>Delete Receipt</a></p>
+              <p><a href='/fuel/reconciliation/receipts/{receipt['id']}/check'>Check Duplicates / Find Statement or Advance Payment</a></p>
               <p><a href='/fuel/receipts'>More receipts</a> · <a href='/fuel'>Fuel Reports</a> · <a href='/fuel/receipts/{receipt['id']}/original'>Download original receipt</a></p>{source_link}{preview}</div>""")
         duplicate_check=("<label><input type='checkbox' name='allow_duplicate' value='yes' style='width:auto;' required> I checked the possible duplicate and this is a different purchase.</label>" if duplicate else '')
         return page(f"""<div class='card'><h1>Review Fuel Receipt</h1>{batch_links(receipt['id'])}{notice}

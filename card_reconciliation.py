@@ -13,6 +13,7 @@ from io import StringIO
 from urllib.parse import urlencode
 from flask import request, redirect, send_file, session, g
 from io import BytesIO
+from receipt_transaction_lookup import approved_receipts,duplicate_checks,register_receipt_lookup
 
 HEADERS={'Status','Date','Description','Debit','Credit','Member Name'}
 
@@ -208,8 +209,37 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
           {"<input type='hidden' name='return_compare' value='1'>" if comparison else ''}{view_fields}
           <p>Remove only the receipt match. The statement entry stays open for review, and the receipt stays saved.</p>
           <button>{esc(label)}</button></form>"""
+    register_receipt_lookup(app,query,query_one,page,esc,comparison_url,member_key)
     @app.get('/fuel/reconciliation/unmatched-receipts')
     def unmatched_statement_receipts():
+        from fuel_reports import iso_date
+        search_key='card_unmatched_receipt_search'
+        if request.args.get('clear_search')=='1':
+            session.pop(search_key,None)
+            return redirect('/fuel/reconciliation/unmatched-receipts')
+        remembered=session.get(search_key,{})
+        saved=remembered if isinstance(remembered,dict) and remembered.get('account')==account_key() else {}
+        explicit=any(key in request.args for key in ('driver_id','start','end'))
+        source=request.args if explicit else saved
+        driver_id=source.get('driver_id','').strip()
+        start=source.get('start','').strip();end=source.get('end','').strip()
+        drivers=query('SELECT id,name,is_deleted FROM drivers ORDER BY name,id')
+        conditions=[];params=[];error=''
+        try:
+            if driver_id=='unassigned':conditions.append('f.driver_id IS NULL')
+            elif driver_id:
+                if driver_id not in {str(d['id']) for d in drivers}:raise ValueError('Choose an existing driver or All drivers.')
+                conditions.append('f.driver_id=?');params.append(int(driver_id))
+            if start:
+                start=iso_date(start);conditions.append('f.purchased_on>=?');params.append(start)
+            if end:
+                end=iso_date(end);conditions.append('f.purchased_on<=?');params.append(end)
+            if start and end and start>end:raise ValueError('Start date must not be after end date.')
+        except ValueError as exc:error=str(exc)
+        if not error:session[search_key]=dict(account=account_key(),driver_id=driver_id,start=start,end=end)
+        options="<option value=''>All drivers</option>"+f"<option value='unassigned' {'selected' if driver_id=='unassigned' else ''}>Unassigned driver</option>"
+        options+=''.join(f"<option value='{d['id']}' {'selected' if str(d['id'])==driver_id else ''}>{esc(d['name'])}{' — Deleted profile' if d['is_deleted'] else ''}</option>" for d in drivers)
+        filters=' AND '+' AND '.join(conditions) if conditions else ''
         receipts=query('''SELECT f.id,f.receipt_id,f.purchased_on,f.transaction_no,f.merchant,f.location,
             f.gallons,f.cents,d.name AS driver_name
             FROM fuel_transactions f
@@ -218,21 +248,31 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
             WHERE NOT EXISTS (SELECT 1 FROM card_statement_reviews v
                 JOIN card_statement_entries e ON e.id=v.entry_id
                 WHERE v.transaction_id=f.id AND v.decision='matched'
-                  AND lower(trim(e.status)) IN ('cleared','posted','settled'))
-            ORDER BY f.purchased_on DESC,f.id''')
+                  AND lower(trim(e.status)) IN ('cleared','posted','settled'))'''+filters+'''
+            ORDER BY f.purchased_on DESC,f.id''',tuple(params)) if not error else []
         total=sum(row['cents'] for row in receipts)
+        duplicates=duplicate_checks(approved_receipts(query)) if receipts else {}
         rows=''.join(f"""<tr><td>{esc(row['driver_name'] or 'Unassigned driver')}</td>
             <td>{esc(row['purchased_on'])}</td><td>{esc(row['transaction_no'])}</td>
             <td>{esc(row['merchant'])}<br>{esc(row['location'])}</td><td>{esc(row['gallons'])}</td>
             <td>${row['cents']/100:,.2f}</td><td>Unmatched</td>
-            <td><a href='/fuel/receipts/{esc(row['receipt_id'])}'>Open Receipt</a></td></tr>""" for row in receipts)
+            <td>{('Possible duplicate ('+str(len(duplicates[row['id']]))+')') if duplicates.get(row['id']) else 'No possible duplicate found'}</td>
+            <td><a href='/fuel/receipts/{esc(row['receipt_id'])}'>Open Receipt</a><br>
+            <a href='/fuel/reconciliation/receipts/{esc(row['receipt_id'])}/check'>Check Receipt / Find Transaction</a></td></tr>""" for row in receipts)
+        summary=f"<p>{len(receipts)} unmatched approved receipt(s) · Total: ${total/100:,.2f}</p>" if not error else f"<p role='alert'>{esc(error)} Search was not run.</p>"
         return page(f"""<div class='card'><h1>Unmatched Receipts</h1>
-          <p>{len(receipts)} unmatched approved receipt(s) · Total: ${total/100:,.2f}</p>
-          <p>Shows all saved, approved receipts across drivers, dates and statements that have no current match to a posted statement entry. Removed matches are included. Pending or unposted charges do not count as matches.</p>
+          <form method='get' action='/fuel/reconciliation/unmatched-receipts'>
+            <div class='form-grid'><label>Driver<select name='driver_id'>{options}</select></label>
+            <label>Start date<input name='start' type='date' value='{esc(start)}'></label>
+            <label>End date<input name='end' type='date' value='{esc(end)}'></label></div>
+            <button>Search Unmatched Receipts</button><button name='clear_search' value='1' formnovalidate>Clear Search</button></form>
+          <p>Dates use the receipt purchase date and include both the start and end date. Leave the driver or dates blank to include all. Your search stays when you switch tabs; Clear Search shows all unmatched receipts.</p>
+          {summary}
+          <p>Shows saved, approved receipts matching your search across all statements that have no current match to a posted statement entry. Removed matches are included. Pending or unposted charges do not count as matches.</p>
           <p>Receipts awaiting approval, imported fuel without a scanned receipt, and deleted receipts are not included. Viewing this list does not change any matches.</p>
           <p><a href='/fuel/reconciliation'>Back to Statement Reconciliation</a> · <a href='/fuel/receipts'>All Fuel Receipts</a></p>
-          <div style='overflow:auto;'><table><tr><th>Driver</th><th>Purchase date</th><th>Receipt / transaction #</th><th>Station / location</th><th>Gallons</th><th>Total</th><th>Status</th><th>Receipt</th></tr>
-          {rows or '<tr><td colspan="8">No unmatched approved receipts found.</td></tr>'}</table></div></div>""")
+          <div style='overflow:auto;'><table><tr><th>Driver</th><th>Purchase date</th><th>Receipt / transaction #</th><th>Station / location</th><th>Gallons</th><th>Total</th><th>Status</th><th>Duplicate check</th><th>Receipt</th></tr>
+          {rows or ('<tr><td colspan="9">Correct the search above.</td></tr>' if error else '<tr><td colspan="9">No unmatched approved receipts found.</td></tr>')}</table></div></div>"""),400 if error else 200
     @app.get('/fuel/reconciliation')
     def statement_home():
         saved=saved_view()

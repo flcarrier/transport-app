@@ -284,13 +284,13 @@ def register_advances(app,db,query,query_one,execute,normalize_sql,page,esc,post
         names={r['id']:r['name'] for r in drivers}
         for r in payments:
             is_paid=r['status'].strip().casefold() in PAID
-            payment_rows+=f"<tr><td><input style='width:auto;' type='checkbox' name='payment_ids' value='{r['id']}'></td><td>{r['paid_on']}</td><td>{esc(r['recipient_name'])}</td><td>{esc(names.get(r['driver_id'],'Unassigned'))}</td><td>{cash(r['cents'])}</td><td>{esc(r['reference_no'])}</td><td>{esc(r['status'])}{'' if is_paid else ' - excluded'}</td><td>{esc(r['review_state'])}</td></tr>"
+            payment_rows+=f"<tr id='advance-payment-{esc(r['id'])}'><td><input style='width:auto;' type='checkbox' name='payment_ids' value='{r['id']}'></td><td>{r['paid_on']}</td><td>{esc(r['recipient_name'])}</td><td>{esc(names.get(r['driver_id'],'Unassigned'))}</td><td>{cash(r['cents'])}</td><td>{esc(r['reference_no'])}</td><td>{esc(r['status'])}{'' if is_paid else ' - excluded'}</td><td>{esc(r['review_state'])}</td></tr>"
         batch=request.args.get('batch','');notice=''
         if batch:
             count=query_one('SELECT COUNT(*) n FROM fuel_advance_batch_items WHERE batch_id=?',(batch,))['n'];notice=f"<p role='status'>Statement saved: {count} Zelle payment(s). Reuploads do not add duplicate transfers. Review which paid transfers are fuel advances below.</p>"
         skipped_count=request.args.get('skipped_recipients','0')
         if skipped_count.isdigit() and 0<int(skipped_count)<=5000:notice+=f"<p role='alert'>Skipped {int(skipped_count)} row(s) with no recipient name. These were not imported or counted. Check the bank export if any were outgoing payments.</p>"
-        return page(f"""<div class='card'><h1>Fuel Advances</h1>{notice}<p>Reconcile money sent in advance against the driver's approved fuel receipts. Pending, canceled and failed transfers are excluded. Importing a statement does not create fuel expenses or initiate payments.</p>
+        return page(f"""<style>tr[id^="advance-payment-"]:target{{background:#fff3bf;outline:2px solid #d97706;}}</style><div class='card'><h1>Fuel Advances</h1>{notice}<p>Reconcile money sent in advance against the driver's approved fuel receipts. Pending, canceled and failed transfers are excluded. Importing a statement does not create fuel expenses or initiate payments.</p>
           <p>Upload outgoing Zelle payments, then select which paid payments are fuel advances and assign the driver. The word fuel is not required. New transfers stay unreviewed and do not count until you select them. Rows without a recipient name are skipped.</p>
           <form method='post' action='/fuel/advances/import' enctype='multipart/form-data'><label>Zelle bank statement CSV<input type='file' name='file' accept='.csv,text/csv' required></label><button>Upload Zelle Statement</button></form>
           <form method='get'><label>Driver<select name='driver_id' required>{options(chosen)}</select></label><button>Open Driver Reconciliation</button></form></div>{setup}{report}{receipt_html}
