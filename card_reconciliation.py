@@ -360,7 +360,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
             if label.strip().casefold()=='status':value=statement_status(value)
             statement_fields+=f'<tr><th>{esc(label)}</th><td>{esc(value)}</td></tr>'
         preview="<p>Choose an approved receipt above to display it beside this statement entry.</p>"
-        receipt_details='';warning=''
+        receipt_details='';warning='';delete_duplicate=''
         if receipt:
             saved=query_one('SELECT images_json,original_name FROM fuel_receipts WHERE id=?',(receipt['receipt_id'],))
             if not saved:return fail('Receipt not found. Refresh the reconciliation entry.',404)
@@ -371,6 +371,11 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
               <tr><th>Receipt total</th><td>${receipt['cents']/100:,.2f}</td></tr><tr><th>Gallons</th><td>{esc(receipt['gallons'])}</td></tr></table>
               <p><a href='/fuel/receipts/{esc(receipt['receipt_id'])}' target='_blank' rel='noopener'>Open Receipt Details</a> · <a href='/fuel/receipts/{esc(receipt['receipt_id'])}/original'>Download Original Receipt</a></p>"""
             if driver_id and receipt['driver_id']!=driver_id:warning="<p role='alert' style='color:#b91c1c;font-weight:bold;'>The receipt driver differs from the assigned statement driver. Review the assignment before matching.</p>"
+            delete_duplicate=f"""<form method='get' action='/fuel/receipts/{esc(receipt['receipt_id'])}/delete'>
+              <input type='hidden' name='compare_batch' value='{esc(batch)}'>
+              <input type='hidden' name='compare_entry' value='{esc(entry)}'>
+              <button>Delete Duplicate Receipt</button></form>
+              <p>Opens confirmation to permanently delete this selected receipt and its fuel purchase. The statement entry is kept.</p>"""
         saved=saved_view()
         back=(f"/fuel/reconciliation/{batch}?unresolved={int(saved['unresolved'])}&page={saved['page']}#entry-{entry}" if saved.get('batch')==batch else entry_url(batch,entry))
         legacy="<p>The original upload was not retained; these are the saved imported statement fields.</p>" if original is None else ''
@@ -411,7 +416,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
           </style><div class='card'><h1>Compare Receipt &amp; Statement</h1>
           <p><a href='{esc(back)}'>Back to This Reconciliation Entry</a></p><p>Review both documents, then use Confirm Match beside the statement entry.</p>
           <form method='get' action='{esc(comparison_url(batch,entry))}' class='comparison-picker'><label>Approved receipt<select name='transaction_id'>{options}</select></label><button>Compare Selected Receipt</button></form>{warning}{alert}</div>
-          <div class='receipt-statement-compare'><section class='card compare-pane'><h2>Receipt</h2><details><summary>Saved Receipt Details</summary>{receipt_details}</details>
+          <div class='receipt-statement-compare'><section class='card compare-pane'><h2>Receipt</h2>{delete_duplicate}<details><summary>Saved Receipt Details</summary>{receipt_details}</details>
           <div class='compare-zoom'><button type='button' data-compare-zoom='out'>Zoom Out</button><button type='button' data-compare-zoom='in'>Zoom In</button><button type='button' data-compare-zoom='fit'>Fit Width</button><span id='compare-zoom-level' aria-live='polite'>100%</span></div>
           <div class='compare-images'>{preview}</div></section>
           <section class='card compare-pane'><h2>Statement Entry</h2><p>{esc(record['original_name'])} · Entry {charge['line_no']}</p>
