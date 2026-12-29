@@ -169,6 +169,7 @@ BASE_HTML = """
     <a href="/fuel">Fuel Reports</a>
     <a href="/fuel/reconciliation">Card Reconciliation</a>
     <a href="/fuel/advances">Fuel Advances</a>
+    <a href="/log-books">Log Books</a>
   </div>
   <hr>
   {{ body|safe }}
@@ -3637,6 +3638,8 @@ statement_driver_fields, statement_report_controls, statement_data, save_stateme
     app, query, query_one, execute, page, html_attr, USE_POSTGRES, driver_trip_total_miles)
 from company_report import register_company_report
 register_company_report(app, query, query_one, page, html_attr, statement_report_controls, statement_data, save_statement_miles)
+from logbooks import register_logbooks
+register_logbooks(app, db, query, query_one, execute, normalize_sql, page, html_attr, USE_POSTGRES)
 app.logger.warning("Database initialized: %s", "PostgreSQL" if USE_POSTGRES else "local SQLite")
 
 
