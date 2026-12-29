@@ -38,7 +38,7 @@ def parse_statement(data):
             debit=cents(row['Debit']);credit=cents(row['Credit'],True)
             if bool(debit)==bool(credit):raise ValueError()
             desc=row['Description'].strip();member=row['Member Name'].strip();status=row['Status'].strip()
-            if not desc or not member or max(len(desc),len(member),len(status))>1000:raise ValueError()
+            if not desc or max(len(desc),len(member),len(status))>1000:raise ValueError()
         except (ValueError,TypeError,KeyError,InvalidOperation,AttributeError):
             raise ValueError(f'Check the date, debit/credit amounts, description and member on CSV line {line}.')
         entries.append(dict(line_no=line,date=date,description=desc,member=member,status=status,debit_cents=debit,credit_cents=credit,fuel=bool(re.search(r"\b(?:pilot|flying\s*j|love'?s|petro|diesel|fuel|speedway|u-gas|shell|chevron|exxon|sunoco|racetrac|raceway|wawa|truck\s*stop)\b",desc,re.I))))
@@ -75,6 +75,7 @@ def is_resolved(row):
 
 
 def reconcile(entries,receipts,mapping,reviews):
+    mapping={key:value for key,value in mapping.items() if key}
     receipts={r['id']:dict(r) for r in receipts}
     excluded_ids={r['id'] for r in entries if not is_posted(r)}
     used_reviews={r['transaction_id']:r for r in reviews if r['decision']=='matched' and r['transaction_id'] and r['entry_id'] not in excluded_ids}
@@ -97,6 +98,7 @@ def reconcile(entries,receipts,mapping,reviews):
             tx=receipts.get(review['transaction_id']);row['receipt']=tx
             row['result']='Matched' if tx and review['fingerprint']==snapshot(tx,driver) else 'Recheck match'
             row['note']=review['note'] if row['result']=='Matched' else 'The receipt or driver assignment changed. Review this match again.'
+        elif not member_key(row['member']):row['result']='Missing member / review';row['note']='Member Name is blank in the uploaded statement. Review this charge: exclude non-fuel entries with a reason, or correct the Member Name in the CSV and reupload before matching a receipt.'
         elif not driver:row['result']='Assign driver';row['note']='Assign this statement member to a driver first.'
         else:
             candidates=[]
@@ -148,6 +150,8 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
     def saved_view():
         saved=session.get('card_reconciliation_view',{})
         return saved if isinstance(saved,dict) and saved.get('account')==account_key() else {}
+    def statement_member_names(batch):
+        return sorted({r['member_name'] for r in query('SELECT member_name FROM card_statement_entries WHERE batch_id=?',(batch,)) if member_key(r['member_name'])})
     def load_reviews():
         return [dict(r) for r in query('''SELECT r.*,e.batch_id AS match_batch,e.line_no AS match_line,
             e.member_name AS match_member,e.purchased_on AS match_date,e.debit_cents AS match_cents,
@@ -344,7 +348,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
             LEFT JOIN drivers d ON d.id=f.driver_id WHERE f.receipt_id IS NOT NULL''')]
         receipt=next((r for r in approved if r['id']==selected),None)
         if selected and not receipt:return fail('Approved receipt not found. It may have been changed or deleted. Return to the entry and select a saved approved receipt.',404)
-        assignment=query_one('SELECT m.driver_id,d.name FROM card_statement_members m LEFT JOIN drivers d ON d.id=m.driver_id WHERE m.member_key=?',(member_key(charge['member_name']),))
+        assignment=query_one('SELECT m.driver_id,d.name FROM card_statement_members m LEFT JOIN drivers d ON d.id=m.driver_id WHERE m.member_key=?',(member_key(charge['member_name']),)) if member_key(charge['member_name']) else None
         driver_id=assignment['driver_id'] if assignment else None
         driver_name=assignment['name'] if assignment and assignment['name'] else 'Unassigned driver'
         choices=[r for r in approved if not driver_id or r['driver_id']==driver_id or r['id']==selected]
@@ -420,7 +424,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
           <div class='compare-zoom'><button type='button' data-compare-zoom='out'>Zoom Out</button><button type='button' data-compare-zoom='in'>Zoom In</button><button type='button' data-compare-zoom='fit'>Fit Width</button><span id='compare-zoom-level' aria-live='polite'>100%</span></div>
           <div class='compare-images'>{preview}</div></section>
           <section class='card compare-pane'><h2>Statement Entry</h2><p>{esc(record['original_name'])} · Entry {charge['line_no']}</p>
-          <p>Statement member: <strong>{esc(charge['member_name'])}</strong><br>Assigned driver: <strong>{esc(driver_name)}</strong></p>{legacy}
+          <p>Statement member: <strong>{esc(charge['member_name'] or 'Member name not provided')}</strong><br>Assigned driver: <strong>{esc(driver_name)}</strong></p>{legacy}
           <table class='compare-statement-table'>{statement_fields}</table>
           {match_controls}
           <p><a href='/fuel/reconciliation/{batch}/statement#statement-line-{charge['line_no']}' target='_blank' rel='noopener'>Open This Entry in the Full Statement</a></p></section></div>
@@ -429,7 +433,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
     @app.post('/fuel/reconciliation/<batch>/members')
     def statement_members(batch):
         if not query_one('SELECT id FROM card_statement_batches WHERE id=?',(batch,)):return fail('Statement not found.',404)
-        members=sorted({r['member_name'] for r in query('SELECT member_name FROM card_statement_entries WHERE batch_id=?',(batch,))})
+        members=statement_member_names(batch)
         try:
             assignments=[]
             for n,member in enumerate(members):
@@ -504,6 +508,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
                         else:
                             if request.form.get('confirmed')!='yes':raise ValueError('Review the charge and receipt, then check the confirmation box.')
                             if charge['credit_cents']:raise ValueError('A credit/payment cannot be matched as a fuel purchase.')
+                            if not member_key(charge['member_name']):raise ValueError('This statement entry has no Member Name. Correct the Member Name in the CSV and reupload before matching a receipt, or exclude a non-fuel charge with a reason.')
                             mapping=run(conn,'SELECT driver_id FROM card_statement_members WHERE member_key=?',(member_key(charge['member_name']),)).fetchone()
                             if not mapping or not mapping['driver_id']:raise ValueError('Assign the statement member to a driver first.')
                             txid=request.form.get('transaction_id','')
@@ -554,7 +559,8 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
         if not record:return fail('Statement not found.',404)
         reviews=load_reviews();rows=rows_for(batch,reviews)
         drivers=query('SELECT id,name,is_deleted FROM drivers ORDER BY name');names={d['id']:d['name'] for d in drivers}
-        mapping={r['member_key']:r['driver_id'] for r in query('SELECT * FROM card_statement_members')}
+        mapping={r['member_key']:r['driver_id'] for r in query('SELECT * FROM card_statement_members') if r['member_key']}
+        missing_members=sum(not member_key(r['member']) for r in rows)
         previous_view=saved_view()
         unresolved_only=request.args.get('unresolved','1' if previous_view.get('unresolved') else '0')=='1'
         raw_page=request.args.get('page','1')
@@ -572,7 +578,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
         remaining=sum(not is_resolved(r) for r in rows)
         heading_color='#b91c1c' if remaining else '#15803d'
         progress=f'{remaining} entry(s) need attention.' if remaining else 'All posted entries are resolved.'
-        members=sorted({r['member'] for r in rows});assignment=''
+        members=statement_member_names(batch);assignment=''
         for n,member in enumerate(members):
             options="<option value=''>Unassigned - choose driver</option>"+''.join(f"<option value='{d['id']}' {'selected' if mapping.get(member_key(member))==d['id'] else ''}>{esc(d['name'])}</option>" for d in drivers if not d['is_deleted'])
             assignment+=f"<label>{esc(member)}<select name='member_{n}'>{options}</select></label>"
@@ -642,7 +648,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
             amount=row['debit_cents'] or -row['credit_cents']
             cards+=f"""<article class='card' id='entry-{row['id']}' data-reconcile-entry data-reconcile-result='{esc(row['result'])}'>
               <h3 style='color:{color};'><a href='/fuel/reconciliation/{batch}/statement#statement-line-{row['line_no']}' target='_blank' rel='noopener' style='color:inherit;text-decoration:underline;' title='View this entry in the uploaded statement'>{row['date']} - ${amount/100:,.2f} - {esc(row['description'])}</a></h3>
-              <p>{esc(row['member'])} → {esc(names.get(row['driver_id'],'Unassigned driver'))} · Statement: {esc(statement_status(row['status']))}</p>
+              <p>{esc(row['member'] or 'Member name not provided')} → {esc(names.get(row['driver_id'],'Unassigned driver'))} · Statement: {esc(statement_status(row['status']))}</p>
               <p style='color:{color};font-weight:bold;'>{state}: {esc(row['result'])}</p><p>{esc(row['note'])}</p><p>{links}</p>{unmatch}{conflicts}{remove_duplicate}
               <form method='post' action='/fuel/reconciliation/{batch}/entries/{row['id']}/review'>
               {view_fields()}
@@ -656,6 +662,7 @@ def register_reconciliation(app,db,query,query_one,execute,normalize_sql,page,es
         return page(f"""<div class='card'><h1 style='color:{heading_color};'>Statement Reconciliation</h1><p>{esc(record['original_name'])} · {len(rows)} cleared / posted / settled transactions</p>
           <form method='get' action='/fuel/reconciliation/unmatched-receipts'><button>Show Unmatched Receipts</button></form>
           <p style='color:{heading_color};font-weight:bold;'>{progress}</p>
+          {f"<p role='alert'>{missing_members} entry(s) have no Member Name in the uploaded statement. They are retained for review and are not assigned to a driver. Exclude non-fuel entries with a reason, or correct the source CSV before matching.</p>" if missing_members else ''}
           <p>Green means matched or excluded with a reason. Red means confirmation or review is still needed, including credits / payments that need classification.</p>
           <p><a href='/fuel/reconciliation/{batch}/statement' target='_blank' rel='noopener'>Open Uploaded Statement</a></p>
           <p>Pending and other unposted statement charges are excluded from matching, duplicate checks and missing-receipt reports.</p>
