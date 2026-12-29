@@ -1386,13 +1386,15 @@ def drivers():
                 from decimal import Decimal
                 card = card_suffix(raw_card) if raw_card else None
                 pay_rate = amount(request.form.get("pay_rate_per_mile"), optional=True, nonnegative=True)
+                from logbooks import whatsapp_number
+                contact_number = whatsapp_number(request.form.get("whatsapp_number"))
                 if pay_rate is not None and pay_rate != pay_rate.quantize(Decimal('.0001')):
                     raise ValueError("Enter a pay rate with no more than four decimal places.")
             except ValueError as exc:
                 return page(f"<p>{html_attr(str(exc))}</p><a href='/drivers'>Back to Drivers</a>"), 400
             if card and query_one("SELECT id FROM drivers WHERE fuel_card=?", (card,)):
                 return page("<p>That fuel card is already assigned to another driver.</p><a href='/drivers'>Back to Drivers</a>"), 400
-            execute("INSERT INTO drivers (name, fuel_card, pay_rate_per_mile) VALUES (?, ?, ?)", (name, card, str(pay_rate) if pay_rate is not None else None))
+            execute("INSERT INTO drivers (name, fuel_card, pay_rate_per_mile, whatsapp_number) VALUES (?, ?, ?, ?)", (name, card, str(pay_rate) if pay_rate is not None else None, contact_number))
         return redirect("/drivers")
 
     rows = query("SELECT * FROM drivers WHERE COALESCE(is_deleted, 0) = 0 ORDER BY name")
@@ -1428,6 +1430,10 @@ def drivers():
             </form>
             {fuel_driver_fields(r['id'], r['fuel_card'])}
             {statement_driver_fields(r)}
+            <form method='post' action='/drivers/{r['id']}/whatsapp'>
+              <label>WhatsApp number (optional, include country code)<input name='whatsapp_number' type='tel' maxlength='40' value='{html_attr('+' + r['whatsapp_number'] if r['whatsapp_number'] else '')}' placeholder='+1 305 555 0123' autocomplete='tel'></label>
+              <button>Save WhatsApp Number</button>
+            </form>
           </td>
           <td>
             <form method='post' action='/drivers/{r['id']}/upload' enctype='multipart/form-data'>
@@ -1456,6 +1462,7 @@ def drivers():
           <input name='name' placeholder='Driver name' required>
           <label>Driver pay per mile ($)<input name='pay_rate_per_mile' type='number' min='0' step='0.0001' placeholder='Optional: enter agreed pay rate'></label>
           <label>Fuel card — last 4 or 5 digits<input name='fuel_card' inputmode='numeric' pattern='[0-9]{{4,5}}' maxlength='5' placeholder='Optional: 01531'></label>
+          <label>WhatsApp number (optional, include country code)<input name='whatsapp_number' type='tel' maxlength='40' placeholder='+1 305 555 0123' autocomplete='tel'></label>
           <button>Add</button>
         </form>
       </div>

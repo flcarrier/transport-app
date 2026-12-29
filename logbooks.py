@@ -1,5 +1,5 @@
 """Private paper-log uploads, reviewed coverage, HOS review and annotated copies."""
-import base64,calendar,hashlib,json,uuid
+import base64,calendar,hashlib,json,re,uuid
 from collections import defaultdict
 from contextlib import closing
 from datetime import date,datetime,timedelta
@@ -14,6 +14,47 @@ from pypdf.generic import ArrayObject,FloatObject,NameObject
 from logbook_rules import day,dates,normalize_records,expanded_documents,audit_logs,date_suggestions,RULE_URL,finding_label
 
 MAX_BYTES=16*1024*1024
+
+
+def whatsapp_number(value):
+    """Optional international digits; an unprefixed U.S. ten-digit number gets 1."""
+    raw=str(value or '').strip()
+    if not raw:return ''
+    if len(raw)>40 or not re.fullmatch(r'\+?[0-9(). \-]+',raw):
+        raise ValueError('Enter a WhatsApp phone number with country code, using digits and phone punctuation only.')
+    number=re.sub(r'[^0-9]','',raw)
+    if len(number)==10 and not raw.startswith('+'):number='1'+number
+    if not re.fullmatch(r'[1-9][0-9]{7,14}',number):
+        raise ValueError('Enter a WhatsApp number with 8 to 15 digits including its country code (example: +1 305 555 0123).')
+    return number
+
+
+def date_ranges(values):
+    groups=[]
+    for value in sorted(set(values)):
+        if groups and day(value)==day(groups[-1][1])+timedelta(days=1):groups[-1][1]=value
+        else:groups.append([value,value])
+    return [a if a==b else f'{a} through {b}' for a,b in groups]
+
+
+def whatsapp_message(driver,start,end,issues,missing):
+    """Bound the click-to-chat text; the PDF retains every date and finding."""
+    name=str(driver['name']).replace('\r',' ').replace('\n',' ')[:120]
+    lines=[f'Hi {name},',f'Log book review: {start} through {end}.']
+    by_day=defaultdict(set)
+    for issue in issues:by_day[issue['date']].add(finding_label(issue))
+    sections=[(f"Missing or not yet reviewed logs ({len(missing)} day{'s' if len(missing)!=1 else ''}):",date_ranges(missing)),
+              (f"Logs needing review ({len(by_day)} day{'s' if len(by_day)!=1 else ''}, {len(issues)} finding{'s' if len(issues)!=1 else ''}):",
+               [value+': '+ '; '.join(sorted(labels)) for value,labels in sorted(by_day.items())])]
+    for heading,items in sections:
+        lines+=['',heading]
+        if not items:lines.append('None.');continue
+        for n,item in enumerate(items):
+            if sum(len(s)+1 for s in lines)+len(item)>1450:
+                lines.append(f'Additional {len(items)-n} item(s) are listed in the PDF report.');break
+            lines.append('- '+item)
+    lines+=['','Please send any missing logs and review the findings against your actual records. See the accompanying PDF report for the dates and details.']
+    return '\n'.join(lines)
 
 def scan_pages(data):
     pages=[]
@@ -107,6 +148,9 @@ def issue_report(driver,start,end,issues,missing):
     return stream.getvalue()
 
 def register_logbooks(app,db,query,query_one,execute,normalize_sql,page,esc,postgres):
+    if postgres:execute('ALTER TABLE drivers ADD COLUMN IF NOT EXISTS whatsapp_number TEXT')
+    elif 'whatsapp_number' not in {r['name'] for r in query('PRAGMA table_info(drivers)')}:
+        execute('ALTER TABLE drivers ADD COLUMN whatsapp_number TEXT')
     for sql in [
         '''CREATE TABLE IF NOT EXISTS logbook_uploads(id TEXT PRIMARY KEY,driver_id INTEGER NOT NULL,original_name TEXT NOT NULL,digest TEXT NOT NULL,original_base64 TEXT NOT NULL,mime TEXT NOT NULL,pages_json TEXT NOT NULL,records_json TEXT NOT NULL DEFAULT '[]',excluded_days_json TEXT NOT NULL DEFAULT '[]',manual_json TEXT NOT NULL DEFAULT '[]',state TEXT NOT NULL DEFAULT 'pending',revision INTEGER NOT NULL DEFAULT 0,uploaded_at TEXT NOT NULL,reviewed_at TEXT)''',
         '''CREATE UNIQUE INDEX IF NOT EXISTS logbook_upload_unique ON logbook_uploads(driver_id,digest)''',
@@ -121,7 +165,7 @@ def register_logbooks(app,db,query,query_one,execute,normalize_sql,page,esc,post
     def document(ident):return query_one('SELECT * FROM logbook_uploads WHERE id=?',(ident,))
     def driver(value):
         if not str(value).isdigit():raise ValueError('Choose a driver.')
-        found=query_one('SELECT id,name,is_deleted FROM drivers WHERE id=?',(int(value),))
+        found=query_one('SELECT id,name,is_deleted,whatsapp_number FROM drivers WHERE id=?',(int(value),))
         if not found:raise ValueError('Choose an existing driver.')
         return found
     def audit(driver_id,start,end):
@@ -141,6 +185,45 @@ def register_logbooks(app,db,query,query_one,execute,normalize_sql,page,esc,post
         return docs,coverage,[i for i in issues if start<=i['date']<=end]
     def save_event(conn,ident,action,payload):
         run(conn,'INSERT INTO logbook_events VALUES (?,?,?,?,?)',(uuid.uuid4().hex,ident,action,json.dumps(payload),datetime.now().isoformat()))
+
+    def report_context():
+        selected=driver(request.args.get('driver_id'));start=day(request.args.get('start')).isoformat();end=day(request.args.get('end')).isoformat();values=dates(start,end)
+        docs,coverage,issues=audit(selected['id'],start,end);setting=query_one('SELECT required_from FROM logbook_settings WHERE driver_id=?',(selected['id'],))
+        missing=[v for v in values if v<=date.today().isoformat() and (not setting or v>=setting['required_from']) and v not in coverage]
+        return selected,start,end,[i for i in issues if not i['review_note']],missing
+
+    @app.post('/drivers/<int:driver_id>/whatsapp')
+    def save_driver_whatsapp(driver_id):
+        if not query_one('SELECT id FROM drivers WHERE id=?',(driver_id,)):return failure('Driver not found.',404)
+        try:number=whatsapp_number(request.form.get('whatsapp_number'))
+        except ValueError as exc:return page(f"<div class='card'><h1>Driver WhatsApp Number</h1><p role='alert'>{esc(str(exc))}</p><a href='/drivers'>Back to Drivers</a></div>"),400
+        execute('UPDATE drivers SET whatsapp_number=? WHERE id=?',(number,driver_id))
+        return redirect('/drivers')
+
+    @app.get('/log-books/whatsapp')
+    def logbook_whatsapp():
+        try:
+            selected,start,end,issues,missing=report_context()
+            message=whatsapp_message(selected,start,end,issues,missing)
+            message_html='\n'.join(esc(line) for line in message.split('\n'))
+            params=urlencode(dict(driver_id=selected['id'],start=start,end=end))
+            try:number=whatsapp_number(selected['whatsapp_number'])
+            except ValueError:number=''
+            if number and not selected['is_deleted']:
+                link='https://wa.me/'+number+'?'+urlencode(dict(text=message))
+                action=f"<a id='open-log-whatsapp' style='display:inline-block;padding:12px 16px;border:1px solid #147d41;border-radius:6px;background:#e5f7eb;color:#14532d;font-weight:bold;' href='{esc(link)}' target='_blank' rel='noopener noreferrer'>Open WhatsApp with Message</a>"
+            elif selected['is_deleted']:action="<p>This driver profile is deleted. Restore it in Drivers before preparing a WhatsApp chat.</p>"
+            else:action="<p>Add a WhatsApp number in this driver's profile, then return here. <a href='/drivers'>Open Drivers</a></p>"
+            return page(f"""<div class='card'><h1>Notify Driver on WhatsApp</h1>
+              <h2>{esc(selected['name'])}</h2><p>WhatsApp number: {esc('+'+number if number else 'Not saved')}</p>
+              <form method='get' action='/log-books/whatsapp'><input type='hidden' name='driver_id' value='{selected['id']}'><div class='form-grid'>
+              <label>Start date<input type='date' name='start' value='{start}' required></label><label>End date<input type='date' name='end' value='{end}' required></label></div><button>Update Message and Report Dates</button></form>
+              <p>{len(missing)} day(s) missing a reviewed log · {len(issues)} finding(s) need review.</p>
+              <label>Message preview<textarea id='log-whatsapp-message' readonly rows='16'>{message_html}</textarea></label>
+              <p>Download the PDF below, open WhatsApp, attach that PDF to the driver's chat, check the recipient and press Send. The button prepares a message; it does not send it or attach the PDF automatically.</p>
+              <p><a id='log-whatsapp-report' href='/log-books/report.pdf?{esc(params)}'>Download Report to Attach</a></p>{action}
+              <p><a href='/log-books?{esc(urlencode(dict(driver_id=selected['id'],month=start[:7])))}'>Back to Driver Calendar</a> · <a href='/drivers'>Edit Driver WhatsApp Number</a></p></div>""")
+        except (ValueError,TypeError) as exc:return failure(str(exc))
 
     @app.get('/log-books')
     def logbook_home():
@@ -189,7 +272,7 @@ def register_logbooks(app,db,query,query_one,execute,normalize_sql,page,esc,post
               <div class='log-calendar'>{''.join(f'<strong>{s}</strong>' for s in ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'])}{''.join(cells)}</div>
               <form method='post' action='/log-books/settings'><input type='hidden' name='driver_id' value='{chosen}'><input type='hidden' name='month' value='{esc(month)}'><label>Require daily logs starting<input type='date' name='required_from' value='{esc(required)}' required></label><button>Save Tracking Start</button></form>
               <p>Missing dates: {', '.join(missing) or 'None'}. A confirmed full-day off-duty range counts for every included date. Uploads with unknown dates remain pending below.</p>
-              <a href='/log-books/report.pdf?{esc(params)}'>Download Logs Needing Attention PDF</a><h2>Findings to Review</h2><div style='overflow:auto;'><table><tr><th>Date</th><th>Finding</th><th>Log</th></tr>{issue_rows or '<tr><td colspan="3">No outstanding findings in entered data.</td></tr>'}</table></div></div>
+              <p><a href='/log-books/report.pdf?{esc(params)}'>Download Logs Needing Attention PDF</a></p><p><a style='display:inline-block;padding:12px 16px;border:1px solid #147d41;border-radius:6px;background:#e5f7eb;color:#14532d;font-weight:bold;' href='/log-books/whatsapp?{esc(params)}'>Notify Driver on WhatsApp</a></p><h2>Findings to Review</h2><div style='overflow:auto;'><table><tr><th>Date</th><th>Finding</th><th>Log</th></tr>{issue_rows or '<tr><td colspan="3">No outstanding findings in entered data.</td></tr>'}</table></div></div>
               <div class='card'><h2>Uploaded Logs</h2><div style='overflow:auto;'><table><tr><th>File</th><th>Review</th><th>Uploaded</th><th>Downloads</th></tr>{document_rows or '<tr><td colspan="4">No logs uploaded for this driver.</td></tr>'}</table></div></div>"""
         return page(f"""<style>.log-calendar{{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;}}.log-day{{min-height:80px;padding:6px;overflow-wrap:anywhere;font-size:13px;}}.log-day a{{display:block;}}@media(max-width:600px){{.log-day{{padding:3px;font-size:10px;min-height:65px;}}}}</style><div class='card'><h1>Log Books</h1>
           <p>Paper logs - U.S. interstate property-carrying, 70 hours / 8 days. Standard checks: 11-hour driving, 14-hour window, 30-minute break, 70/8 cycle and 34-hour restart. Special rules and missing history require review.</p>
@@ -393,9 +476,6 @@ def register_logbooks(app,db,query,query_one,execute,normalize_sql,page,esc,post
     @app.get('/log-books/report.pdf')
     def logbook_report():
         try:
-            selected=driver(request.args.get('driver_id'));start=day(request.args.get('start')).isoformat();end=day(request.args.get('end')).isoformat();values=dates(start,end)
-            docs,coverage,issues=audit(selected['id'],start,end);setting=query_one('SELECT required_from FROM logbook_settings WHERE driver_id=?',(selected['id'],))
-            missing=[v for v in values if v<=date.today().isoformat() and (not setting or v>=setting['required_from']) and v not in coverage]
-            issues=[i for i in issues if not i['review_note']]
+            selected,start,end,issues,missing=report_context()
             return send_file(BytesIO(issue_report(selected,start,end,issues,missing)),mimetype='application/pdf',as_attachment=True,download_name=f"log_issues_driver_{selected['id']}_{start}_to_{end}.pdf")
         except ValueError as exc:return failure(str(exc))
