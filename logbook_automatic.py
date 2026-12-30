@@ -83,7 +83,16 @@ def register_automatic(app,db,query,query_one,execute,normalize_sql,postgres):
         job=get(ident);doc=query_one('SELECT * FROM logbook_uploads WHERE id=?',(ident,))
         if not job or not valid(job,doc):return [],[]
         history=query("SELECT id,state,original_name,records_json,excluded_days_json,revision FROM logbook_uploads WHERE driver_id=? AND id!=? AND state='reviewed'",(doc['driver_id'],ident))
-        return automatic_findings(dict(doc),json.loads(job['results_json']),history)
+        results=json.loads(job['results_json']);records,issues=automatic_findings(dict(doc),results,history)
+        if job['state']!='done':
+            completed={r['page'] for r in results};total=len(json.loads(doc['pages_json']))
+            for n in range(total):
+                if n in completed:continue
+                issue=dict(upload_id=ident,record_id='unread',date='Unknown date',page=n,box=None,code='READING_REVIEW',
+                    message=f"Automatic review is {job['state']} ({len(completed)} of {total} pages read). This source page has not been read; its dates, duty periods and DOT findings have not been checked. "+job['error'],
+                    start=None,end=None,original_name=doc['original_name'],source_revision=doc['revision'],review_note='')
+                issue['key']=hashlib.sha256(json.dumps(issue,sort_keys=True).encode()).hexdigest();issues.append(issue)
+        return records,issues
     def process(job):
         ident=job['upload_id'];token=job['claim_token'];results=json.loads(job['results_json'])
         def update(state,n,error=''):
