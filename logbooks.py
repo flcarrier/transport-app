@@ -209,9 +209,14 @@ def register_logbooks(app,db,query,query_one,execute,normalize_sql,page,esc,post
             params=urlencode(dict(driver_id=selected['id'],start=start,end=end))
             try:number=whatsapp_number(selected['whatsapp_number'])
             except ValueError:number=''
+            share=''
             if number and not selected['is_deleted']:
                 link='https://wa.me/'+number+'?'+urlencode(dict(text=message))
-                action=f"<a id='open-log-whatsapp' style='display:inline-block;padding:12px 16px;border:1px solid #147d41;border-radius:6px;background:#e5f7eb;color:#14532d;font-weight:bold;' href='{esc(link)}' target='_blank' rel='noopener noreferrer'>Open WhatsApp with Message</a>"
+                action=f"<a id='open-log-whatsapp' href='{esc(link)}' target='_blank' rel='noopener noreferrer'>Open Driver Chat with Text Only</a>"
+                config=dict(filename=f"log_issues_driver_{selected['id']}_{start}_to_{end}.pdf",driver_name=selected['name'],driver_number='+'+number,message=message,pdf_base64=base64.b64encode(issue_report(selected,start,end,issues,missing)).decode())
+                share=f"""<button type='button' id='share-log-whatsapp' disabled style='background:#e5f7eb;color:#14532d;border:1px solid #147d41;'>Share Report PDF to WhatsApp</button>
+                  <p id='log-share-status' role='status' aria-live='polite'>Preparing the report. If sharing is unavailable, use the download below.</p>
+                  <script type='application/json' id='log-share-config'>{json.dumps(config).replace('<','\\u003c')}</script><script src='/log-books/share.js'></script>"""
             elif selected['is_deleted']:action="<p>This driver profile is deleted. Restore it in Drivers before preparing a WhatsApp chat.</p>"
             else:action="<p>Add a WhatsApp number in this driver's profile, then return here. <a href='/drivers'>Open Drivers</a></p>"
             return page(f"""<div class='card'><h1>Notify Driver on WhatsApp</h1>
@@ -220,10 +225,15 @@ def register_logbooks(app,db,query,query_one,execute,normalize_sql,page,esc,post
               <label>Start date<input type='date' name='start' value='{start}' required></label><label>End date<input type='date' name='end' value='{end}' required></label></div><button>Update Message and Report Dates</button></form>
               <p>{len(missing)} day(s) missing a reviewed log · {len(issues)} finding(s) need review.</p>
               <label>Message preview<textarea id='log-whatsapp-message' readonly rows='16'>{message_html}</textarea></label>
-              <p>Download the PDF below, open WhatsApp, attach that PDF to the driver's chat, check the recipient and press Send. The button prepares a message; it does not send it or attach the PDF automatically.</p>
-              <p><a id='log-whatsapp-report' href='/log-books/report.pdf?{esc(params)}'>Download Report to Attach</a></p>{action}
+              <p>Share Report PDF includes this report in your device's share menu. Choose WhatsApp, select this driver and press Send. The share menu cannot automatically choose the driver. Some apps may omit the message text; the PDF contains the full report.</p>
+              {share}
+              <p>If WhatsApp is not listed, download the PDF and attach it in the driver's chat. The text-only chat link does not attach the PDF. Refresh this page to prepare an updated report.</p>
+              <p><a id='log-whatsapp-report' href='/log-books/report.pdf?{esc(params)}'>Download Report to Attach</a></p><p>{action}</p>
               <p><a href='/log-books?{esc(urlencode(dict(driver_id=selected['id'],month=start[:7])))}'>Back to Driver Calendar</a> · <a href='/drivers'>Edit Driver WhatsApp Number</a></p></div>""")
         except (ValueError,TypeError) as exc:return failure(str(exc))
+
+    @app.get('/log-books/share.js')
+    def logbook_share_script():return app.response_class(Path(__file__).with_name('logbook_share.js').read_text(encoding='utf-8'),mimetype='application/javascript')
 
     @app.get('/log-books')
     def logbook_home():
