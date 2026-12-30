@@ -11,7 +11,7 @@ LABELS={'DRIVING_11':'11-hour driving limit','WINDOW_14':'14-hour driving window
     'OVERLAPPING_TIMES':'Overlapping duty periods','DUPLICATE_DATE':'Overlapping dated logs','MANUAL_REVIEW':'Reviewer finding','FUTURE_DATE':'Future log date'}
 
 def finding_label(issue):
-    label=LABELS.get(issue['code'],'Log finding')
+    label=LABELS.get(issue['code'],{'FIELD_REVIEW':'Form field needs review','CARRIER_REVIEW':'Carrier name needs correction','TOTALS_REVIEW':'Daily totals disagree','RECAP_REVIEW':'Recap arithmetic','DATE_REVIEW':'Date needs confirmation','READING_REVIEW':'Handwriting needs review'}.get(issue['code'],'Log finding'))
     if issue.get('start') is not None:
         stamp=lambda t:f'{t//60:02d}:{t%60:02d}'
         label+=' ('+stamp(issue['start'])+'-'+stamp(issue['end'])+')'

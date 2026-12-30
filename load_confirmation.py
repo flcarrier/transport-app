@@ -7,6 +7,7 @@ from difflib import SequenceMatcher
 from flask import request, jsonify
 from PIL import Image, ImageOps
 from pypdf import PdfReader
+from pdf_render_lock import PDF_RENDER_LOCK
 
 MAX_BYTES = 12 * 1024 * 1024
 MAX_PAGES = 6
@@ -35,6 +36,9 @@ def read_upload(upload):
 
 
 def document_pages(data):
+    with PDF_RENDER_LOCK:return _document_pages(data)
+
+def _document_pages(data):
     """Return per-page embedded text plus previews for OCR/review."""
     pages = []
     if data.startswith(b'%PDF-'):

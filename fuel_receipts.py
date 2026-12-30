@@ -15,7 +15,7 @@ from PIL import Image, ImageOps, UnidentifiedImageError
 
 from receipt_ocr import normalize_text, improve_fields, OCR_HELPERS
 
-PDF_LOCK = threading.Lock()
+from pdf_render_lock import PDF_RENDER_LOCK as PDF_LOCK
 
 
 def receipt_upload_controls():

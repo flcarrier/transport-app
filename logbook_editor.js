@@ -56,7 +56,7 @@
  }
  if(!records.length)records=[blank()];render();
  function changePage(){image.src=config.pages[Number(pageSelect.value)].url;selection=null;overlay.style.display='none';manual.elements.page.value=pageSelect.value;manual.elements.box_json.value='';}
- pageSelect.addEventListener('change',changePage);changePage();
+ pageSelect.addEventListener('change',changePage);pageSelect.addEventListener('input',changePage);changePage();
  function point(event){const b=image.getBoundingClientRect();return [Math.max(0,Math.min(1,(event.clientX-b.left)/b.width)),Math.max(0,Math.min(1,(event.clientY-b.top)/b.height))];}
  function paint(){if(!selection)return;overlay.style.display='block';overlay.style.left=selection[0]*100+'%';overlay.style.top=selection[1]*100+'%';overlay.style.width=(selection[2]-selection[0])*100+'%';overlay.style.height=(selection[3]-selection[1])*100+'%';}
  wrap.addEventListener('pointerdown',event=>{origin=point(event);wrap.setPointerCapture(event.pointerId);event.preventDefault();});

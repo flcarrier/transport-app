@@ -12,7 +12,8 @@ from pypdf import PdfReader,PdfWriter
 from pypdf.annotations import Highlight,Text,Rectangle
 from pypdf.generic import ArrayObject,FloatObject,NameObject
 from logbook_rules import day,dates,normalize_records,expanded_documents,audit_logs,date_suggestions,RULE_URL,finding_label
-from logbook_handwriting import register_handwriting,available as handwriting_available
+from logbook_handwriting import register_handwriting,available as handwriting_available,PDF_RENDER_LOCK
+from logbook_automatic import register_automatic,automatic_panel
 
 MAX_BYTES=16*1024*1024
 
@@ -58,6 +59,9 @@ def whatsapp_message(driver,start,end,issues,missing):
     return '\n'.join(lines)
 
 def scan_pages(data):
+    with PDF_RENDER_LOCK:return _scan_pages(data)
+
+def _scan_pages(data):
     pages=[]
     def add(image,text=''):
         image.thumbnail((1800,1800));out=BytesIO();image.save(out,'JPEG',quality=88)
@@ -105,7 +109,7 @@ def review_pdf(document,issues):
         if issue['upload_id']!=document['id']:continue
         n=issue['page'];page=writer.pages[n];crop=page.cropbox
         width,height=float(crop.width),float(crop.height);left,bottom=float(crop.left),float(crop.bottom)
-        precise=bool(issue.get('box')) and (issue.get('start') is not None or issue['code']=='MANUAL_REVIEW')
+        precise=bool(issue.get('box')) and (issue.get('start') is not None or issue['code'] in ('MANUAL_REVIEW','FIELD_REVIEW','CARRIER_REVIEW','TOTALS_REVIEW','RECAP_REVIEW','DATE_REVIEW'))
         box=issue['box'] if precise else [.03,.02,.97,.08]
         x0,y0,x1,y1=box
         if precise and issue.get('start') is not None:
@@ -130,13 +134,14 @@ def review_pdf(document,issues):
     writer.add_metadata({'/Title':'Log Book Review Copy - original retained'})
     result=BytesIO();writer.write(result);return result.getvalue()
 
-def issue_report(driver,start,end,issues,missing):
+def issue_report(driver,start,end,issues,missing,provisional=False,records=None):
     from reportlab.platypus import SimpleDocTemplate,Paragraph,Spacer,Table,TableStyle
     from reportlab.lib.styles import getSampleStyleSheet
     from reportlab.lib import colors
     from xml.sax.saxutils import escape
     stream=BytesIO();styles=getSampleStyleSheet();p=lambda s:Paragraph(escape(str(s)),styles['BodyText'])
-    story=[Paragraph('Log Books - Issues and Missing Days',styles['Title']),p(driver['name']),p(f'{start} through {end} - U.S. property carrying 70 hours / 8 days'),Spacer(1,10),p('Review aid based on confirmed transcriptions. Missing history, special rules and unreadable handwriting require review. Corrected logs must accurately reflect the driver\'s actual activities; this report does not change the original log.'),Spacer(1,10)]
+    notice='Automatic DOT review of unconfirmed scan readings. Findings can be recognition errors. Confirm dates, graph lines, required fields and prior duty history before approving. Calendar coverage is not certified. Confirm paper-log / ELD exemption eligibility separately; the scan does not establish an exemption.' if provisional else 'Review aid based on confirmed transcriptions. Missing history, special rules and unreadable handwriting require review. Corrected logs must accurately reflect the driver\'s actual activities; this report does not change the original log.'
+    story=[Paragraph('Automatic DOT Review - Draft' if provisional else 'Log Books - Issues and Missing Days',styles['Title']),p(driver['name']),p(f'{start} through {end} - U.S. property carrying 70 hours / 8 days'),Spacer(1,10),p(notice),Spacer(1,10)]
     rows=[['Date','Needs attention','Source']]
     for value in missing:rows.append([p(value),p('Log not received / reviewed'),p('No reviewed record covering this day')])
     for issue in issues:
@@ -144,6 +149,16 @@ def issue_report(driver,start,end,issues,missing):
     if len(rows)==1:rows.append([p(''),p('No outstanding findings in the entered data.'),p('This is not a compliance certificate.')])
     table=Table(rows,colWidths=[70,285,165],repeatRows=1)
     table.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor('#eef3ff')),('VALIGN',(0,0),(-1,-1),'TOP'),('BOTTOMPADDING',(0,0),(-1,-1),8),('LINEBELOW',(0,0),(-1,0),.5,colors.grey)]));story.append(table)
+    if provisional and records:
+        story += [Spacer(1,14),Paragraph('Read Duty Totals - Verify Against Scan',styles['Heading2'])]
+        hours=[[p(t) for t in ('Date / source','Driving','Other duty','Rest','Total duty')]]
+        for r in sorted(records,key=lambda r:(r['start'],r['page'])):
+            totals={s:sum(e['end']-e['start'] for e in r['events'] if e['status']==s)/60 for s in ('driving','on','off','sleeper')}
+            if r['kind']=='off_range':totals['off']=24
+            label=r['start']+(' through '+r['end'] if r['kind']=='off_range' and r['end']!=r['start'] else '')+f" (page {r['page']+1})"
+            hours.append([p(label),p(f"{totals['driving']:g}"),p(f"{totals['on']:g}"),p(f"{totals['off']+totals['sleeper']:g}"),p(f"{totals['driving']+totals['on']:g}")])
+        t=Table(hours,colWidths=[200,80,80,80,80],repeatRows=1);t.setStyle(TableStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor('#eef3ff')),('VALIGN',(0,0),(-1,-1),'TOP'),('BOTTOMPADDING',(0,0),(-1,-1),7)]));story.append(t)
+        story += [Spacer(1,8),p('Hours are scan transcriptions, not confirmation of actual activity. Missing dates, duplicate dates and unreadable periods prevent a complete check. A 70-hour assessment needs contiguous prior duty history or a confirmed 34-hour restart; do not treat a simple total as a clearance.')]
     story+=[Spacer(1,10),p('Rules: '+RULE_URL),p('Recordkeeping: https://www.ecfr.gov/current/title-49/section-395.8')]
     SimpleDocTemplate(stream,pagesize=(612,792),leftMargin=46,rightMargin=46,topMargin=35,bottomMargin=35).build(story)
     return stream.getvalue()
@@ -161,6 +176,7 @@ def register_logbooks(app,db,query,query_one,execute,normalize_sql,page,esc,post
         '''CREATE TABLE IF NOT EXISTS logbook_issue_reviews(issue_key TEXT PRIMARY KEY,driver_id INTEGER NOT NULL,note TEXT NOT NULL,reviewed_at TEXT NOT NULL)''']:
         execute(sql)
     register_handwriting(app,db,query,query_one,execute,normalize_sql,postgres)
+    automatic=register_automatic(app,db,query,query_one,execute,normalize_sql,postgres)
     def run(conn,sql,params=()):
         cursor=conn.cursor();cursor.execute(normalize_sql(sql) if postgres else sql,params);return cursor
     def failure(message,code=400):return page(f"<div class='card'><h1>Log Books</h1><p role='alert'>{esc(message)}</p><a href='/log-books'>Back to Log Books</a></div>"),code
@@ -289,7 +305,8 @@ def register_logbooks(app,db,query,query_one,execute,normalize_sql,page,esc,post
         return page(f"""<style>.log-calendar{{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:4px;}}.log-day{{min-height:80px;padding:6px;overflow-wrap:anywhere;font-size:13px;}}.log-day a{{display:block;}}@media(max-width:600px){{.log-day{{padding:3px;font-size:10px;min-height:65px;}}}}</style><div class='card'><h1>Log Books</h1>
           <p>Paper logs - U.S. interstate property-carrying, 70 hours / 8 days. Standard checks: 11-hour driving, 14-hour window, 30-minute break, 70/8 cycle and 34-hour restart. Special rules and missing history require review.</p>
           <form method='get'><div class='form-grid'><label>Driver<select name='driver_id' required>{options}</select></label><label>Calendar month<input type='month' name='month' value='{esc(month)}' required></label></div><button>Open Driver Calendar</button></form>
-          <form method='post' action='/log-books/upload' enctype='multipart/form-data'><label>Upload logs for driver<select name='driver_id' required>{options}</select></label><label>Scanned log files<input type='file' name='files' accept='.pdf,.jpg,.jpeg,.png,.heic,.heif,.tif,.tiff' multiple required></label><button>Upload Log Books</button></form>
+          <form method='post' action='/log-books/upload' enctype='multipart/form-data'><label>Upload logs for driver<select name='driver_id' required>{options}</select></label><label>Scanned log files<input type='file' name='files' accept='.pdf,.jpg,.jpeg,.png,.heic,.heif,.tif,.tiff' multiple required></label>
+          <label><input type='checkbox' name='automatic_review' value='yes' {'checked' if handwriting_available() else 'disabled'} style='width:auto;'> Automatically read all pages with OpenAI, run DOT checks and prepare highlighted errors. API usage charges apply. Results remain a draft for review.</label><button>Upload Log Books</button></form>
           <p>Upload PDFs or phone scans, then review dates, duty periods and off-duty ranges before calendar coverage is confirmed. Keep the original log; highlights are added only to review copies.</p>
           <p><a href='{RULE_URL}' target='_blank' rel='noopener'>Hours-of-service rules</a> · <a href='https://www.ecfr.gov/current/title-49/section-395.8' target='_blank' rel='noopener'>Recordkeeping and multi-day off-duty records</a></p></div>{panel}""")
 
@@ -325,6 +342,10 @@ def register_logbooks(app,db,query,query_one,execute,normalize_sql,page,esc,post
                     conn.commit()
                 except Exception:conn.rollback();raise
             ident=ready[0]['id'] if ready[0].get('existing') else query_one('SELECT id FROM logbook_uploads WHERE driver_id=? AND digest=?',(chosen['id'],ready[0]['digest']))['id']
+            if request.form.get('automatic_review')=='yes' and handwriting_available():
+                for item in ready:
+                    actual=item['id'] if item.get('existing') else query_one('SELECT id FROM logbook_uploads WHERE driver_id=? AND digest=?',(chosen['id'],item['digest']))['id']
+                    if document(actual)['state']!='void':automatic['enqueue'](actual)
             return redirect('/log-books/'+ident)
         except (ValueError,TypeError,OverflowError) as exc:return failure(str(exc))
         except Exception:app.logger.exception('Log upload failed');return failure('The log file could not be read. Try an unlocked PDF, JPG or PNG scan.',409)
@@ -352,6 +373,19 @@ def register_logbooks(app,db,query,query_one,execute,normalize_sql,page,esc,post
     @app.get('/log-books/editor.js')
     def logbook_editor_script():return app.response_class(Path(__file__).with_name('logbook_editor.js').read_text(encoding='utf-8'),mimetype='application/javascript')
 
+    @app.get('/log-books/automatic.js')
+    def logbook_automatic_script():return app.response_class(Path(__file__).with_name('logbook_automatic.js').read_text(encoding='utf-8'),mimetype='application/javascript')
+
+    @app.get('/log-books/<ident>/automatic-report.pdf')
+    def logbook_automatic_report(ident):
+        found=document(ident)
+        if not found:return failure('Log not found.',404)
+        records,issues=automatic['findings'](ident)
+        if not automatic['get'](ident) or not (records or issues):return failure('No current automatic findings are available. Run or resume Automatic DOT Check first.',409)
+        values=[r['start'] for r in records]+[r['end'] for r in records]
+        data=issue_report(driver(found['driver_id']),min(values) if values else 'Unknown dates',max(values) if values else 'Unknown dates',issues,[],True,records)
+        return send_file(BytesIO(data),mimetype='application/pdf',as_attachment=False,download_name='automatic-log-review.pdf')
+
     @app.get('/log-books/<ident>')
     def logbook_review(ident,message='',status=200,submitted=None):
         found=document(ident)
@@ -361,11 +395,14 @@ def register_logbooks(app,db,query,query_one,execute,normalize_sql,page,esc,post
         issues=audit(selected['id'],min(record_dates),max(record_dates))[2] if record_dates else []
         issues=[i for i in issues if i['upload_id']==ident]
         config=dict(id=ident,driver_id=found['driver_id'],revision=found['revision'],records=records,handwriting_available=handwriting_available(),pages=[dict(url=f'/log-books/{ident}/image/{n}',text=p['text']) for n,p in enumerate(pages)])
+        auto_job=automatic['get'](ident);auto_issues=automatic['findings'](ident)[1]
+        config['automatic_state']=auto_job['state'] if auto_job and automatic['valid'](auto_job,found) else 'not_started'
+        auto_panel=automatic_panel(ident,auto_job,found,len(pages),auto_issues,esc,handwriting_available())
         issue_html=''.join(f"""<tr><td>{i['date']}<br>Page {i['page']+1}</td><td>{esc(finding_label(i))}: {esc(i['message'])}<br>{'Reviewed: '+esc(i['review_note']) if i['review_note'] else 'Needs review'}</td><td><form method='post' action='/log-books/issues/review'><input type='hidden' name='driver_id' value='{found['driver_id']}'><input type='hidden' name='upload_id' value='{ident}'><input type='hidden' name='issue_key' value='{i['key']}'><label>Review / exception explanation<input name='note' maxlength='2000' required></label><button>Record Review Note</button></form></td></tr>""" for i in issues)
         return page(f"""<style>.log-edit{{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:start;}}.log-edit>*{{min-width:0;}}.log-record{{border:1px solid #ccc;padding:12px;margin:12px 0;}}.log-record input[type=checkbox]{{width:auto;}}#log-image-wrap{{position:relative;touch-action:none;}}#log-image{{width:100%;display:block;}}#log-selection{{position:absolute;border:2px solid #d97706;background:#ffb00033;pointer-events:none;display:none;}}@media(max-width:900px){{.log-edit{{grid-template-columns:minmax(0,1fr);}}}}</style>
           <div class='card'><h1>Review Log Book</h1><p>{esc(selected['name'])} - {esc(found['original_name'])} - {esc(found['state'])}</p>
           {f"<p role='alert'>{esc(message)}</p>" if message else ''}<p><a href='/log-books?{esc(urlencode(dict(driver_id=found['driver_id'],month=record_dates[0][:7] if record_dates else date.today().strftime('%Y-%m'))))}'>Driver Calendar / Uploaded Logs</a> · <a href='/log-books/{ident}/original'>Download Original</a> · <a href='/log-books/{ident}/annotated.pdf'>Highlighted Review PDF</a></p>
-          <p>Read Handwriting / Fill Fields enters readable dates and duty periods into an editable draft. Check unclear entries against the scan before saving the reviewed log. Use an off-duty range only when the source explicitly records full consecutive days off duty. Use the home terminal's time basis.</p></div>
+          <p>Read Handwriting / Fill Fields enters readable dates and duty periods into an editable draft. Check unclear entries against the scan before saving the reviewed log. Use an off-duty range only when the source explicitly records full consecutive days off duty. Use the home terminal's time basis.</p></div>{auto_panel}
           <div class='card'><form method='post' action='/log-books/{ident}/state'><label><input type='checkbox' name='confirmed' value='yes' required style='width:auto;'> Keep the original and change only whether this upload contributes to the calendar and checks.</label><button name='action' value='{'restore' if found['state']=='void' else 'void'}'>{'Restore as Draft for Review' if found['state']=='void' else 'Remove This Upload from Calendar / Checks'}</button></form></div>
           <div class='log-edit'><section class='card'><label>Source page<select id='log-page'>{''.join(f'<option value="{n}">Page {n+1}</option>' for n in range(len(pages)))}</select></label>
           <div id='log-image-wrap'><img id='log-image' alt='Uploaded log page'><div id='log-selection'></div></div>
@@ -385,7 +422,7 @@ def register_logbooks(app,db,query,query_one,execute,normalize_sql,page,esc,post
           <label><input type='checkbox' name='confirmed' value='yes' style='width:auto;'> I reviewed the driver, dates, full-day off-duty ranges, duty periods and selected source areas against this uploaded log.</label>
           <button name='action' value='review'>Save Reviewed Log / Run Checks</button><button name='action' value='draft'>Save Draft</button></form></section></div>
           <div class='card'><h2>Log Findings</h2><p>Review notes record your assessment and never alter the original. Special exceptions, sleeper splits and incomplete history require qualified review; standard checks do not certify compliance.</p><div style='overflow:auto;'><table><tr><th>Date / page</th><th>Finding</th><th>Review</th></tr>{issue_html or '<tr><td colspan="3">Save reviewed dates and duty periods to run checks. Manual issues are also listed after a dated record is added.</td></tr>'}</table></div></div>
-          <script type='application/json' id='log-config'>{json.dumps(config).replace('<','\\u003c')}</script><script src='/log-books/editor.js'></script>"""),status
+          <script type='application/json' id='log-config'>{json.dumps(config).replace('<','\\u003c')}</script><script src='/log-books/editor.js'></script><script src='/log-books/automatic.js'></script>"""),status
 
     @app.post('/log-books/<ident>/review')
     def logbook_save(ident):
@@ -487,6 +524,7 @@ def register_logbooks(app,db,query,query_one,execute,normalize_sql,page,esc,post
         if not found:return failure('Log not found.',404)
         values=[v for r in json.loads(found['records_json']) for v in dates(r['start'],r['end'])]+[i['date'] for i in json.loads(found['manual_json'])]
         issues=audit(found['driver_id'],min(values),max(values))[2] if values else []
+        issues+=automatic['findings'](ident)[1]
         if found['mime']!='application/pdf':
             found=dict(found,pages_json=json.dumps([dict(image=r['image_base64']) for r in query('SELECT image_base64 FROM logbook_pages WHERE upload_id=? ORDER BY page_no',(ident,))]))
         return send_file(BytesIO(review_pdf(found,issues)),mimetype='application/pdf',as_attachment=True,download_name='log_review_'+ident[:8]+'.pdf')
