@@ -1,4 +1,13 @@
 (() => {
+ function mergeHandwritingPage(current,incoming,page,replace=false){
+   if(!Array.isArray(incoming)||incoming.some(r=>!r||r.page!==page||!r.start))throw new Error('Invalid page reading.');
+   const existing=current.some(r=>Number(r.page)===page&&(r.start||(r.events||[]).length));
+   if(existing&&!replace)return {records:current,applied:false};
+   if(!incoming.length)return {records:current,applied:false};
+   const records=current.filter(r=>Number(r.page)!==page).concat(incoming.map(r=>({...r,certified:false,fields_complete:false})));
+   return {records,applied:true};
+ }
+ if(typeof module!=='undefined'&&module.exports){module.exports={mergeHandwritingPage};return;}
  const config=JSON.parse(document.getElementById('log-config').textContent),form=document.getElementById('log-review-form');
  const container=document.getElementById('log-records'),pageSelect=document.getElementById('log-page'),image=document.getElementById('log-image');
  const wrap=document.getElementById('log-image-wrap'),overlay=document.getElementById('log-selection'),areaRecord=document.getElementById('log-area-record');
@@ -57,6 +66,64 @@
  document.getElementById('log-add-record').addEventListener('click',()=>{records.push(blank());remember();render();});
  form.addEventListener('submit',()=>{form.elements.records_json.value=JSON.stringify(records);remember();});
  window.addEventListener('pagehide',remember);
+ const readButton=document.getElementById('log-read-handwriting'),undoButton=document.getElementById('log-undo-handwriting');
+ const aiStatus=document.getElementById('log-handwriting-status'),aiResults=document.getElementById('log-handwriting-results');
+ let undoSnapshot=null,reading=false;
+ undoButton.addEventListener('click',()=>{if(reading||!undoSnapshot)return;records=JSON.parse(undoSnapshot);undoSnapshot=null;undoButton.disabled=true;remember();render();aiStatus.textContent='Automatic fill was undone. The saved log and original scan were not changed.';});
+ async function readingRequest(path,options){
+   const response=await fetch(path,{credentials:'same-origin',cache:'no-store',...options});
+   const result=await response.json().catch(()=>({error:'The reading session expired. Sign in again and reopen the log.'}));
+   if(!response.ok)throw new Error(result.error||'This page could not be read. Nothing was saved.');return result;
+ }
+ async function readPage(n,retry=false){
+   let result=await readingRequest('/log-books/'+config.id+'/read-handwriting',{method:'POST',headers:{'Content-Type':'application/json','X-CSRF-Token':form.elements._csrf?.value||''},body:JSON.stringify({page:n,expected_revision:config.revision,confirmed:true,retry})});
+   const deadline=Date.now()+230000;
+   while(result.state==='queued'||result.state==='reading'){
+     if(Date.now()>deadline)throw new Error('This page is taking too long. Reopen the log before retrying.');
+     await new Promise(resolve=>setTimeout(resolve,1800));
+     result=await readingRequest('/log-books/'+config.id+'/read-handwriting/'+result.job_id);
+   }
+   if(result.state!=='done'||!result.result)throw new Error(result.error||'The page reading did not finish.');
+   return result.result;
+ }
+ function applyReading(result,n,replace=false){
+   const merged=mergeHandwritingPage(records,result.records,n,replace);
+   if(merged.applied){records=merged.records;remember();render();undoButton.disabled=false;}
+   return merged.applied;
+ }
+ async function readPages(numbers,retry=false){
+   if(reading)return;
+   if(!config.handwriting_available){aiStatus.textContent='Automatic handwriting entry needs administrator setup.';return;}
+   if(!document.getElementById('log-ai-confirmed').checked){aiStatus.textContent='Confirm that these scanned pages may be sent to OpenAI before reading.';return;}
+   reading=true;readButton.disabled=true;undoButton.disabled=true;undoSnapshot=JSON.stringify(records);aiResults.replaceChildren();
+   let filled=0,failed=false;
+   try{
+     for(const n of numbers){
+       aiStatus.textContent='Reading handwriting and duty graph on page '+(n+1)+' ('+(numbers.indexOf(n)+1)+' of '+numbers.length+').';
+       let result;
+       try{result=await readPage(n,retry);}
+       catch(error){
+         failed=true;element('p','Page '+(n+1)+': '+error.message,aiResults);
+         button(aiResults,'Retry Page '+(n+1),()=>readPages([n],true));
+         break; // Do not spend more requests after a service or session failure.
+       }
+       const section=element('div',null,aiResults);element('h3','Page '+(n+1),section);
+       (result.warnings||[]).forEach(warning=>element('p',warning,section));
+       if(applyReading(result,n)){
+         filled+=result.records.length;element('p','Filled '+result.records.length+' draft record(s). Review the fields before saving.',section);
+       }else if(result.records.length){
+         element('p','Your existing records for this page were kept. Detected fields are ready if you choose to replace this page\'s draft.',section);
+         button(section,'Use Detected Fields for Page '+(n+1),()=>{
+           if(reading||!window.confirm('Replace the draft records for page '+(n+1)+' with the detected fields? Other pages and saved originals will be kept.'))return;
+           undoSnapshot=JSON.stringify(records);applyReading(result,n,true);aiStatus.textContent='Detected fields filled for page '+(n+1)+'. Check the scan before saving.';
+         });
+       }else element('p','No readable dated records were filled. Check the page and enter any unclear dates.',section);
+     }
+     aiStatus.textContent=(failed?'Reading stopped. ':'Reading finished. ')+filled+' draft record(s) filled automatically. No saved calendar coverage was changed. Review the scan, confirm the details and save the reviewed log.';
+   }catch(error){aiStatus.textContent=error.message||'Reading could not finish. Your existing draft was kept.';}
+   finally{reading=false;readButton.disabled=false;undoButton.disabled=!undoSnapshot;}
+ }
+ readButton.addEventListener('click',()=>readPages(document.getElementById('log-read-scope').value==='current'?[Number(pageSelect.value)]:config.pages.map((_,n)=>n)));
  document.getElementById('log-ocr').addEventListener('click',async event=>{
    const b=event.currentTarget;b.disabled=true;let worker;
    try{

@@ -12,6 +12,7 @@ from pypdf import PdfReader,PdfWriter
 from pypdf.annotations import Highlight,Text,Rectangle
 from pypdf.generic import ArrayObject,FloatObject,NameObject
 from logbook_rules import day,dates,normalize_records,expanded_documents,audit_logs,date_suggestions,RULE_URL,finding_label
+from logbook_handwriting import register_handwriting,available as handwriting_available
 
 MAX_BYTES=16*1024*1024
 
@@ -159,6 +160,7 @@ def register_logbooks(app,db,query,query_one,execute,normalize_sql,page,esc,post
         '''CREATE TABLE IF NOT EXISTS logbook_events(id TEXT PRIMARY KEY,upload_id TEXT,action TEXT NOT NULL,payload_json TEXT NOT NULL,created_at TEXT NOT NULL)''',
         '''CREATE TABLE IF NOT EXISTS logbook_issue_reviews(issue_key TEXT PRIMARY KEY,driver_id INTEGER NOT NULL,note TEXT NOT NULL,reviewed_at TEXT NOT NULL)''']:
         execute(sql)
+    register_handwriting(app,db,query,query_one,execute,normalize_sql,postgres)
     def run(conn,sql,params=()):
         cursor=conn.cursor();cursor.execute(normalize_sql(sql) if postgres else sql,params);return cursor
     def failure(message,code=400):return page(f"<div class='card'><h1>Log Books</h1><p role='alert'>{esc(message)}</p><a href='/log-books'>Back to Log Books</a></div>"),code
@@ -358,18 +360,24 @@ def register_logbooks(app,db,query,query_one,execute,normalize_sql,page,esc,post
         record_dates=([v for r in records for v in dates(r['start'],r['end'])] if records else [])+[i['date'] for i in json.loads(found['manual_json'])]
         issues=audit(selected['id'],min(record_dates),max(record_dates))[2] if record_dates else []
         issues=[i for i in issues if i['upload_id']==ident]
-        config=dict(id=ident,driver_id=found['driver_id'],revision=found['revision'],records=records,pages=[dict(url=f'/log-books/{ident}/image/{n}',text=p['text']) for n,p in enumerate(pages)])
+        config=dict(id=ident,driver_id=found['driver_id'],revision=found['revision'],records=records,handwriting_available=handwriting_available(),pages=[dict(url=f'/log-books/{ident}/image/{n}',text=p['text']) for n,p in enumerate(pages)])
         issue_html=''.join(f"""<tr><td>{i['date']}<br>Page {i['page']+1}</td><td>{esc(finding_label(i))}: {esc(i['message'])}<br>{'Reviewed: '+esc(i['review_note']) if i['review_note'] else 'Needs review'}</td><td><form method='post' action='/log-books/issues/review'><input type='hidden' name='driver_id' value='{found['driver_id']}'><input type='hidden' name='upload_id' value='{ident}'><input type='hidden' name='issue_key' value='{i['key']}'><label>Review / exception explanation<input name='note' maxlength='2000' required></label><button>Record Review Note</button></form></td></tr>""" for i in issues)
         return page(f"""<style>.log-edit{{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:16px;align-items:start;}}.log-edit>*{{min-width:0;}}.log-record{{border:1px solid #ccc;padding:12px;margin:12px 0;}}.log-record input[type=checkbox]{{width:auto;}}#log-image-wrap{{position:relative;touch-action:none;}}#log-image{{width:100%;display:block;}}#log-selection{{position:absolute;border:2px solid #d97706;background:#ffb00033;pointer-events:none;display:none;}}@media(max-width:900px){{.log-edit{{grid-template-columns:minmax(0,1fr);}}}}</style>
           <div class='card'><h1>Review Log Book</h1><p>{esc(selected['name'])} - {esc(found['original_name'])} - {esc(found['state'])}</p>
           {f"<p role='alert'>{esc(message)}</p>" if message else ''}<p><a href='/log-books?{esc(urlencode(dict(driver_id=found['driver_id'],month=record_dates[0][:7] if record_dates else date.today().strftime('%Y-%m'))))}'>Driver Calendar / Uploaded Logs</a> · <a href='/log-books/{ident}/original'>Download Original</a> · <a href='/log-books/{ident}/annotated.pdf'>Highlighted Review PDF</a></p>
-          <p>Review the scan and enter every duty period. OCR suggests dates only; handwriting and graph lines need human verification. Use an off-duty range only when the source explicitly records full consecutive days off duty. Use the home terminal's time basis.</p></div>
+          <p>Read Handwriting / Fill Fields enters readable dates and duty periods into an editable draft. Check unclear entries against the scan before saving the reviewed log. Use an off-duty range only when the source explicitly records full consecutive days off duty. Use the home terminal's time basis.</p></div>
           <div class='card'><form method='post' action='/log-books/{ident}/state'><label><input type='checkbox' name='confirmed' value='yes' required style='width:auto;'> Keep the original and change only whether this upload contributes to the calendar and checks.</label><button name='action' value='{'restore' if found['state']=='void' else 'void'}'>{'Restore as Draft for Review' if found['state']=='void' else 'Remove This Upload from Calendar / Checks'}</button></form></div>
           <div class='log-edit'><section class='card'><label>Source page<select id='log-page'>{''.join(f'<option value="{n}">Page {n+1}</option>' for n in range(len(pages)))}</select></label>
           <div id='log-image-wrap'><img id='log-image' alt='Uploaded log page'><div id='log-selection'></div></div>
           <p>Drag across the duty grid to select a highlight area. For automatic time highlights, select only the 00:00-to-24:00 grid. If no area is selected, the review PDF uses a page-level marker.</p>
           <label>Apply selected area to record<select id='log-area-record'></select></label><button type='button' id='log-apply-area'>Use Selected Log Area</button>
-          <button type='button' id='log-ocr'>Read Scan / Suggest Dates</button><p id='log-ocr-status' role='status'></p><div id='log-suggestions'></div>
+          <h2>Automatic Handwriting Entry</h2>
+          <p>{'The reader sends the selected scanned pages to OpenAI to read handwriting and graph lines. AI usage charges may apply. Unclear details require your review.' if handwriting_available() else 'Automatic handwriting entry needs administrator setup. You can still use the basic date reader or enter details manually.'}</p>
+          <label>Pages to read<select id='log-read-scope'><option value='all'>All {len(pages)} pages</option><option value='current'>Current source page only</option></select></label>
+          <label><input type='checkbox' id='log-ai-confirmed' style='width:auto;'> I agree to send these scanned pages to OpenAI for automatic reading.</label>
+          <button type='button' id='log-read-handwriting' {'disabled' if not handwriting_available() or found['state']=='void' else ''}>Read Handwriting / Fill Fields</button>
+          <button type='button' id='log-undo-handwriting' disabled>Undo Automatic Fill</button><p id='log-handwriting-status' role='status' aria-live='polite'></p><div id='log-handwriting-results'></div>
+          <details><summary>Basic date reader</summary><button type='button' id='log-ocr'>Read Scan / Suggest Dates Only</button><p id='log-ocr-status' role='status'></p><div id='log-suggestions'></div></details>
           <form id='log-manual-issue' method='post' action='/log-books/{ident}/issues'><input type='hidden' name='page' value='0'><input type='hidden' name='box_json' value=''><label>Issue date<input name='date' type='date' required></label><label>Problem found on this page<textarea name='message' maxlength='2000' required></textarea></label><button>Add Highlighted Issue</button></form></section>
           <section class='card'><form id='log-review-form' method='post' action='/log-books/{ident}/review'><input type='hidden' name='expected_revision' value='{found['revision']}'><input type='hidden' name='records_json'>
           <div id='log-records'></div><button type='button' id='log-add-record'>Add Log Date / Off-Duty Range</button>
